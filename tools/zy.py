@@ -188,7 +188,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 
 import os
 import re

@@ -12,6 +12,34 @@
 
 ---
 
+## v1.1.3 · 2026-11-30（仅 sc_deploy.py：修复授权返回为空 + 扩展开关自动化）
+
+> 只改 `tools/sc_deploy.py`（5 个 py 版本号对齐到 1.1.3），**脚本本体不动，`@version` 仍为 1.0.9**，
+> 不需要重新发布脚本、不需要重建镜像。把新版 `sc_deploy.py` 同步进容器即可生效。
+
+- **改了什么**：三处。
+  ① `_CdpSession.evaluate()` 的 `exceptionDetails` 检查层级错了——CDP 返回里它与 `result`
+  平级，旧代码去 `inner` 里找，任何 JS 异常都被吞成 `value=None`，表现成「授权返回为空」。
+  现改为读外层 `exceptionDetails` 并明确抛出，日志能看到真实异常。
+  ② `_GRANT_COOKIE_JS` 的两处 `chrome.runtime.sendMessage`（清标记 / 触发运行）加 2.5 秒
+  超时兜底：SW 冻结时不回调，旧版整个 async 卡死、CDP 拿不到值；现在到点即返回，
+  授权写入本身走 `storage.local` 不依赖 SW，不受影响。
+  ③ `grant_cookie()`：SW 兜底通道复用扩展页面通道拿到的 uuid，不再在 SW 里跑
+  `getAllScripts`（SW 冻结报 `message port closed before a response`）；`chrome.storage.session`
+  写失败不再判整体失败（local 已落盘即可）。
+  ④ `_ALLOW_JS` 增加 Site access=On all sites / Incognito / 文件 URL / 收集错误
+  的自动开启（字段不存在或旧版不支持就跳过），日志打 `· 扩展开关 ...`，
+  这些以前靠用户在 chrome://extensions 详情页手点。
+- **为什么改**：11-30 15:27 日志——v1.1.2 重试已生效、部署走到第⑤步，但
+  `[扩展页面] 授权返回为空` + `[service worker] 读不到脚本列表: message port closed`，
+  两个通道都没写成授权，脚本 15:28 仍报 `Cookie 读取被拒绝`。根因是上面 ①② ③。
+  用户同时指出截图里那些扩展开关一直是手动开的，应由脚本处理，故加 ④。
+- **影响文件**：`tools/sc_deploy.py`（四处逻辑 + 版本号），其余 4 个 py（仅版本号），本节。
+- **怎么验证**：下次部署应看到 `· 扩展开关 ScriptCat: 已开 ...`，授权阶段
+  `· [扩展页面] 新授权 7 / 生效 7 个`（若 SW 真需要兜底则是 `[service worker] ... 生效 N 个`，
+  且不再出现 `message port closed`）；脚本唤醒后不再报 `Cookie 读取被拒绝`。
+  4 种边界（7 授权 / 0+SW / session 失败 / local 失败）已用模拟对象测过，py_compile 全过。
+
 ## v1.1.2 · 2026-11-30（仅 zy.py：部署 Broken pipe 重试 + 登录后重启补授权）
 
 > 只改 `tools/zy.py`（5 个 py 版本号对齐到 1.1.2），**脚本本体不动，`@version` 仍为 1.0.9**，

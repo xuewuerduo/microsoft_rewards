@@ -59,7 +59,7 @@ sc_deploy.py — 脚本猫（ScriptCat）扩展 + 脚本「一键部署 / 更新
 """
 
 # 项目版本号：与 microsoft-rewards.user.js @version / zy.py 保持一致，便于部署核对。
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 
 import argparse
 import atexit
@@ -264,9 +264,16 @@ class _CdpSession:
             "returnByValue": True,
             "awaitPromise": True,
         }, timeout)
+        # CDP Runtime.evaluate 的响应：{"result":{"result":{...},"exceptionDetails":{...}}}
+        # sess.call 返回外层 result，所以 exceptionDetails 与 result 是平级的。
+        # 旧版错写成 inner.get("exceptionDetails")（inner 是 inner result），
+        # 任何 JS 异常都会被吞掉、value 为 None，表现成「授权返回为空」。
+        detail = res.get("exceptionDetails")
+        if detail:
+            ex = detail.get("exception") or {}
+            msg = (ex.get("description") or detail.get("text") or "JS 异常")
+            raise RuntimeError("页面脚本异常: %s" % str(msg)[:400])
         inner = res.get("result") or {}
-        if inner.get("exceptionDetails"):
-            raise RuntimeError("页面脚本异常: %s" % inner["exceptionDetails"])
         return inner.get("value")
 
     def close(self):
@@ -762,6 +769,40 @@ _ALLOW_JS = r"""(async function(){
       }
     }
   }
+  // 站点访问 / 无痕 / 文件 URL / 错误收集：扩展详情页的这些开关以前靠人工点，
+  // 这里一并程序化开启（字段不存在或旧版不支持就跳过，不影响主流程）。
+  var misc = [];
+  for (var m = 0; m < hits.length; m++) {
+    var mid = hits[m].id;
+    var minfo = await call(dp.getExtensionInfo.bind(dp), mid) || {};
+    var patch = {}, tried = [];
+    // Site access → "On all sites"（allUrlsAccess 在部分是对象 {isActive}，部分是 bool）
+    var aa = minfo.allUrlsAccess;
+    if (aa !== undefined) {
+      var aaActive = (typeof aa === 'object') ? !!aa.isActive : !!aa;
+      if (!aaActive) { patch.allUrlsAccess = true; tried.push('site'); }
+    }
+    // Incognito / 文件 URL / 收集错误：兼容 bool 与 {isActive} 两种返回
+    var flags = [['incognitoAccess','incognito'], ['fileAccess','fileUrls'], ['errorCollection','errors']];
+    for (var f = 0; f < flags.length; f++) {
+      var fk = flags[f][0], fv = minfo[fk];
+      if (fv === undefined) continue;
+      var fActive = (typeof fv === 'object') ? !!fv.isActive : !!fv;
+      if (!fActive) { patch[fk] = true; tried.push(flags[f][1]); }
+    }
+    if (Object.keys(patch).length) {
+      try {
+        var pp = Object.assign({extensionId: mid}, patch);
+        var pr = await new Promise(function(res){
+          try { dp.updateExtensionConfiguration(pp, function(){ res({ok:1}); }); }
+          catch(e) { res({err:String(e && e.message || e)}); }
+        });
+        if (pr && pr.err) misc.push(hits[m].name + ": " + tried.join(",") + " 失败 " + pr.err);
+        else misc.push(hits[m].name + ": 已开 " + tried.join(","));
+      } catch(e) { misc.push(hits[m].name + ": " + tried.join(",") + " 异常 " + String(e)); }
+    }
+  }
+
   // 重载一次：worker 被冻结/没在轮询时，光改权限它不会自己重新注册用户脚本
   for (var k = 0; k < changed.length; k++) {
     var rid = changed[k];
@@ -779,7 +820,8 @@ _ALLOW_JS = r"""(async function(){
               hasKey: (usa !== undefined),
               active: !!(usa && usa.isActive), enabled: !!(usa && usa.isEnabled)});
   }
-  return JSON.stringify({devMode: devMode, exts: out, changed: changed, errors: errors});
+  return JSON.stringify({devMode: devMode, exts: out, changed: changed,
+                         errors: errors, misc: misc});
 })()"""
 
 
@@ -848,6 +890,8 @@ def allow_userscripts(port, log=print):
         ok = False
     if res.get("changed"):
         log("    · 已新开启 %d 个扩展：%s" % (len(res["changed"]), ", ".join(res["changed"])))
+    for m in res.get("misc") or []:
+        log("    · 扩展开关 %s" % m)
     log("    · 开发者模式：%s" % ("已开启" if res.get("devMode") else "未开启（可能影响用户脚本）"))
     return ok
 
@@ -1816,6 +1860,28 @@ _GRANT_COOKIE_JS = r"""(async function(){
   var now = Date.now();
   var all0 = await chrome.storage.local.get(null);
 
+  // SW 冻结时 chrome.runtime.sendMessage 的回调可能永远不来。
+  // 加超时兜底：到点就返回，绝不把整个 async 拖死（否则 CDP awaitPromise
+  // 拿不到值，表现为「授权返回为空」）。授权写入本身用 storage.local，
+  // 不依赖 SW，所以这里超时不影响真正生效的授权。
+  function sendMsg(msg, ms){
+    return new Promise(function(res){
+      var done = false;
+      var t = setTimeout(function(){
+        if (!done) { done = true; res({code: -1, message: "SW 未响应(超时)"}); }
+      }, ms || 2500);
+      try {
+        chrome.runtime.sendMessage(msg, function(x){
+          if (done) return;
+          done = true; clearTimeout(t);
+          res(x || {code: -1, message: String(chrome.runtime.lastError && chrome.runtime.lastError.message || "")});
+        });
+      } catch(e) {
+        if (!done) { done = true; clearTimeout(t); res({code: -1, message: String(e && e.message || e)}); }
+      }
+    });
+  }
+
   for (var i = 0; i < HOSTS.length; i++) {
     var h = HOSTS[i];
     var key = "permission:" + UUID + ":cookie:" + h;
@@ -1842,17 +1908,15 @@ _GRANT_COOKIE_JS = r"""(async function(){
   // 避免每次启动都把脚本内的探测状态推倒重来。
   if (out.written.length > 0 || RUN) {
     try {
-      var r = await new Promise(function(res){
-        chrome.runtime.sendMessage({
-          action: "serviceWorker/value/setScriptValues",
-          // 新老两套键都清：zy.js 0.72 起把标记改到 Perm. 前缀（不再被每轮收工清掉），
-          // 老版本写的是 Config. 前缀，留着会互相打架。Denied 改成记录时间戳，
-          // 清成 0 就等于「从没拒绝过」，下一次运行会重新申请并拿到授权。
-          data: {uuid: UUID, keyValuePairs: [
-            ["Perm.cookieDeniedAt", 0], ["Perm.cookieProbed", false],
-            ["Config.cookieDenied", false], ["Config.cookieProbed", false]
-          ]}
-        }, function(x){ res(x || {code: -1, message: String(chrome.runtime.lastError && chrome.runtime.lastError.message || "")}); });
+      // 新老两套键都清：zy.js 0.72 起把标记改到 Perm. 前缀（不再被每轮收工清掉），
+      // 老版本写的是 Config. 前缀，留着会互相打架。Denied 改成记录时间戳，
+      // 清成 0 就等于「从没拒绝过」，下一次运行会重新申请并拿到授权。
+      var r = await sendMsg({
+        action: "serviceWorker/value/setScriptValues",
+        data: {uuid: UUID, keyValuePairs: [
+          ["Perm.cookieDeniedAt", 0], ["Perm.cookieProbed", false],
+          ["Config.cookieDenied", false], ["Config.cookieProbed", false]
+        ]}
       });
       out.resetFlags = {code: (r && r.code), message: (r && r.message) || ""};
     } catch (e) { out.resetFlags = {code: -1, message: String(e)}; }
@@ -1860,10 +1924,7 @@ _GRANT_COOKIE_JS = r"""(async function(){
 
   if (RUN) {
     try {
-      var rr = await new Promise(function(res){
-        chrome.runtime.sendMessage({action: "serviceWorker/runtime/runScript", data: UUID},
-          function(x){ res(x || {code: -1, message: String(chrome.runtime.lastError && chrome.runtime.lastError.message || "")}); });
-      });
+      var rr = await sendMsg({action: "serviceWorker/runtime/runScript", data: UUID});
       out.run = {code: (rr && rr.code), message: (rr && rr.message) || ""};
     } catch (e) { out.run = {code: -1, message: String(e)}; }
   }
@@ -1896,18 +1957,24 @@ def grant_cookie(port, hosts=None, do_run=False, ext_id=None,
         log("    [!] 连不上 CDP %d: %s" % (port, e))
         return False
 
-    def _grant_on(ws, tag):
-        """在一次 CDP 会话里执行授权写入，返回 (是否真正生效, 生效域名数)。"""
+    def _grant_on(ws, tag, uuid=None):
+        """在一次 CDP 会话里执行授权写入，返回 (是否真正生效, 生效域名数, uuid)。
+
+        uuid 可由调用方传入：SW 通道里 find_script 要经 chrome.runtime.sendMessage
+        走 getAllScripts，SW 冻结时端口关闭（message port closed），根本读不到脚本
+        列表。uuid 从扩展页面通道拿到后复用即可，不必在 SW 里重查。
+        """
         sess = _CdpSession(ws)
         try:
-            hit, why = find_script(sess, name_hint)
-            if not hit:
-                log("    [!] [%s] 没找到脚本，无法授权：%s" % (tag, why))
-                return False, 0
-            uuid = hit.get("uuid") or ""
+            if not uuid:
+                hit, why = find_script(sess, name_hint)
+                if not hit:
+                    log("    [!] [%s] 没找到脚本，无法授权：%s" % (tag, why))
+                    return False, 0, None
+                uuid = hit.get("uuid") or ""
             if not uuid:
                 log("    [!] [%s] 脚本没有 uuid，无法授权" % tag)
-                return False, 0
+                return False, 0, None
             js = (_GRANT_COOKIE_JS
                   .replace("__UUID__", uuid)
                   .replace("__HOSTS__", json.dumps(hosts))
@@ -1917,10 +1984,10 @@ def grant_cookie(port, hosts=None, do_run=False, ext_id=None,
                 res = json.loads(raw) if isinstance(raw, str) else (raw or {})
             except Exception:
                 log("    [!] [%s] 授权返回无法解析: %r" % (tag, raw))
-                return False, 0
+                return False, 0, uuid
             if not isinstance(res, dict) or not res:
                 log("    [!] [%s] 授权返回为空，换通道重试" % tag)
-                return False, 0
+                return False, 0, uuid
             for err in res.get("errors") or []:
                 log("    [!] %s" % err)
             rows = res.get("rows") or []
@@ -1942,18 +2009,21 @@ def grant_cookie(port, hosts=None, do_run=False, ext_id=None,
                 else:
                     log("    [!] 触发运行失败: %s" % (run.get("message") or run))
             # 关键：必须至少有一个 allow=true 的域名，否则视为未生效（旧版漏判这里）
-            ok = not res.get("errors") and not deny and len(allow) > 0
-            return ok, len(allow)
+            # session 写失败只影响 SW 内存缓存，storage.local 已落盘，不算致命
+            fatal = [e for e in (res.get("errors") or []) if " session:" not in e]
+            ok = not fatal and not deny and len(allow) > 0
+            return ok, len(allow), uuid
         except Exception as e:
             log("    [!] [%s] 授权失败: %s" % (tag, e))
-            return False, 0
+            return False, 0, uuid
         finally:
             sess.close()
 
     # 主通道：扩展页面
+    uuid = None
     ws = ext_page_ws(port, ext_id=ext_id, log=log)
     if ws:
-        ok, _ = _grant_on(ws, "扩展页面")
+        ok, _, uuid = _grant_on(ws, "扩展页面")
         if ok:
             return True
     else:
@@ -1967,7 +2037,8 @@ def grant_cookie(port, hosts=None, do_run=False, ext_id=None,
     if not sw:
         log("    [!] 拿不到 service worker，Cookie 授权未完成")
         return False
-    ok, _ = _grant_on(sw, "service worker")
+    # 复用扩展页面通道拿到的 uuid，避免在 SW 里再走 getAllScripts（SW 冻结会失败）
+    ok, _, _ = _grant_on(sw, "service worker", uuid=uuid)
     if not ok:
         log("    [!] Cookie 授权两个通道均未生效：脚本运行时 GM_cookie 可能被权限门禁拒绝")
     return ok
