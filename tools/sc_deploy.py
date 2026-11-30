@@ -59,7 +59,7 @@ sc_deploy.py — 脚本猫（ScriptCat）扩展 + 脚本「一键部署 / 更新
 """
 
 # 项目版本号：与 microsoft-rewards.user.js @version / zy.py 保持一致，便于部署核对。
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 import argparse
 import atexit
@@ -1879,7 +1879,16 @@ _GRANT_COOKIE_JS = r"""(async function(){
 
 def grant_cookie(port, hosts=None, do_run=False, ext_id=None,
                  name_hint=SCRIPT_NAME_HINT, log=print):
-    """写入 Cookie 永久授权（等价弹窗里选「永久 + 允许」），无需 GUI。"""
+    """写入 Cookie 永久授权（等价弹窗里选「永久 + 允许」），无需 GUI。
+
+    v1.1.1 两处修复：
+      ① 旧版返回条件漏判 allow_n：授权一条都没写进去也报「✅ Cookie 永久授权」，
+         而脚本猫 GM_cookie 有权限门禁（@connect 内域名查不到 allow 记录直接抛错），
+         假成功会让脚本运行时报「Cookie 读取被拒绝或超时」。现在必须 allow_n>0。
+      ② 脚本猫的权限 DAO 跑在 service worker 且开了内存缓存（permissionDAO.enableCache），
+         在扩展页面上下文直接写 chrome.storage.local 不一定被 SW 读到。增加一个
+         service worker 通道兜底：扩展页面写不出授权时，用 SW 的 CDP 会话重试。
+    """
     hosts = hosts or list(COOKIE_HOSTS_DEFAULT)
     try:
         list_targets(port)
@@ -1887,54 +1896,81 @@ def grant_cookie(port, hosts=None, do_run=False, ext_id=None,
         log("    [!] 连不上 CDP %d: %s" % (port, e))
         return False
 
-    ws = ext_page_ws(port, ext_id=ext_id, log=log)
-    if not ws:
-        return False
-    sess = _CdpSession(ws)
-    try:
-        hit, why = find_script(sess, name_hint)
-        if not hit:
-            log("    [!] 没找到脚本，无法授权：%s" % why)
-            return False
-        uuid = hit.get("uuid") or ""
-        if not uuid:
-            log("    [!] 脚本没有 uuid，无法授权")
-            return False
-        js = (_GRANT_COOKIE_JS
-              .replace("__UUID__", uuid)
-              .replace("__HOSTS__", json.dumps(hosts))
-              .replace("__RUN__", "true" if do_run else "false"))
-        raw = sess.evaluate(js, timeout=60)
+    def _grant_on(ws, tag):
+        """在一次 CDP 会话里执行授权写入，返回 (是否真正生效, 生效域名数)。"""
+        sess = _CdpSession(ws)
         try:
-            res = json.loads(raw) if isinstance(raw, str) else (raw or {})
-        except Exception:
-            log("    [!] 授权返回无法解析: %r" % (raw,))
-            return False
+            hit, why = find_script(sess, name_hint)
+            if not hit:
+                log("    [!] [%s] 没找到脚本，无法授权：%s" % (tag, why))
+                return False, 0
+            uuid = hit.get("uuid") or ""
+            if not uuid:
+                log("    [!] [%s] 脚本没有 uuid，无法授权" % tag)
+                return False, 0
+            js = (_GRANT_COOKIE_JS
+                  .replace("__UUID__", uuid)
+                  .replace("__HOSTS__", json.dumps(hosts))
+                  .replace("__RUN__", "true" if do_run else "false"))
+            raw = sess.evaluate(js, timeout=60)
+            try:
+                res = json.loads(raw) if isinstance(raw, str) else (raw or {})
+            except Exception:
+                log("    [!] [%s] 授权返回无法解析: %r" % (tag, raw))
+                return False, 0
+            if not isinstance(res, dict) or not res:
+                log("    [!] [%s] 授权返回为空，换通道重试" % tag)
+                return False, 0
+            for err in res.get("errors") or []:
+                log("    [!] %s" % err)
+            rows = res.get("rows") or []
+            allow = [r["host"] for r in rows if r.get("allow")]
+            deny = [r["host"] for r in rows if not r.get("allow")]
+            log("    · [%s] 新授权 %d / 已有 %d / 生效 %d 个"
+                % (tag, len(res.get("written") or []),
+                   len(res.get("existed") or []), len(allow)))
+            if res.get("written"):
+                log("    ✅ 新授权: %s" % ", ".join(res["written"]))
+            if res.get("existed"):
+                log("    = 已有授权: %s" % ", ".join(res["existed"]))
+            if deny:
+                log("    [!] 存在 allow=false：%s" % ", ".join(deny))
+            if do_run:
+                run = res.get("run") or {}
+                if run.get("code") == 0:
+                    log("    · 已触发脚本运行一次")
+                else:
+                    log("    [!] 触发运行失败: %s" % (run.get("message") or run))
+            # 关键：必须至少有一个 allow=true 的域名，否则视为未生效（旧版漏判这里）
+            ok = not res.get("errors") and not deny and len(allow) > 0
+            return ok, len(allow)
+        except Exception as e:
+            log("    [!] [%s] 授权失败: %s" % (tag, e))
+            return False, 0
+        finally:
+            sess.close()
 
-        if res.get("written"):
-            log("    ✅ 新授权: %s" % ", ".join(res["written"]))
-        if res.get("existed"):
-            log("    = 已有授权: %s" % ", ".join(res["existed"]))
-        for err in res.get("errors") or []:
-            log("    [!] %s" % err)
-        rows = res.get("rows") or []
-        deny = [r["host"] for r in rows if not r.get("allow")]
-        allow_n = len([r for r in rows if r.get("allow")])
-        log("    · 当前 authorized 域名 %d 个" % allow_n)
-        if deny:
-            log("    [!] 存在 allow=false：%s" % ", ".join(deny))
-        if do_run:
-            run = res.get("run") or {}
-            if run.get("code") == 0:
-                log("    · 已触发脚本运行一次")
-            else:
-                log("    [!] 触发运行失败: %s" % (run.get("message") or run))
-        return not res.get("errors") and not deny
-    except Exception as e:
-        log("    [!] 授权失败: %s" % e)
+    # 主通道：扩展页面
+    ws = ext_page_ws(port, ext_id=ext_id, log=log)
+    if ws:
+        ok, _ = _grant_on(ws, "扩展页面")
+        if ok:
+            return True
+    else:
+        log("    [!] 拿不到扩展页面，直接尝试 service worker 通道")
+
+    # 兜底通道：service worker（权限 DAO 与其内存缓存都在这里）
+    try:
+        sw = sw_ws(port)
+    except Exception:
+        sw = None
+    if not sw:
+        log("    [!] 拿不到 service worker，Cookie 授权未完成")
         return False
-    finally:
-        sess.close()
+    ok, _ = _grant_on(sw, "service worker")
+    if not ok:
+        log("    [!] Cookie 授权两个通道均未生效：脚本运行时 GM_cookie 可能被权限门禁拒绝")
+    return ok
 
 
 def run_script(port, ext_id=None, name_hint=SCRIPT_NAME_HINT, log=print, retries=3):
