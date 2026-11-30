@@ -1,6 +1,9 @@
 # 忽略测试与本地状态
 .chrome-test/
 .workbuddy/
+# podman 本地镜像/存储与导出的镜像 tar（约 1GB，不入库）
+.podman/
+zhuque-novnc-alpine-*.tar
 __pycache__/
 *.pyc
 *.log

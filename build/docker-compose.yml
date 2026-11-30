@@ -1,0 +1,19 @@
+services:
+  zhuque:
+    image: zhuque-novnc-alpine:latest
+    container_name: zq-gui
+    restart: unless-stopped
+    ports:
+      - "13000:3000"   # 朱雀面板
+      - "18080:8080"   # noVNC 桌面（GUI 任务运行时按需启动）
+    environment:
+      - WATCHDOG=1
+      - TZ=Asia/Shanghai   # 时区：确保 date 等命令显示北京时间
+      # RUN_WINDOW / RUN_DEADLINE 在朱雀面板「环境变量」里配置，不在这里重复设置
+    devices:
+      - /dev/dri:/dev/dri
+    volumes:
+      - ./data:/app/data        # 面板数据（app.db/脚本/helpers）
+      - ./profiles:/data/profiles  # 各账号浏览器 profile（从零创建，无需预置模板）
+      - ./gui-watchdog.sh:/usr/local/bin/gui-watchdog.sh:ro  # 看门狗：任务退出后清浏览器+拆桌面(noVNC)
+      - /etc/localtime:/etc/localtime:ro  # 时区：任务子进程无 TZ 环境时默认用本地时间（修复任务日志慢 8 小时）

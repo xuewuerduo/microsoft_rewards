@@ -187,8 +187,8 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
-# 发版时与 JS @version 一起 bump（当前 1.0.3 为待发版）。
-__version__ = "1.0.9"
+# 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
+__version__ = "1.1.0"
 
 import os
 import re
@@ -1951,8 +1951,28 @@ def _ensure_script_latest(name: str, port: int, user_dir: str = None,
                                           user_dir=user_dir, guess=False) or None
         st = sd.get_status(port, name_hint=SC_SCRIPT_NAME, ext_id=eid)
         if not st.get("ok"):
-            logger.warning(f"  ⚠️ 账号 {name} 读不到已装脚本版本：{st.get('detail') or '未知'}")
-            return False
+            detail = st.get("detail") or ""
+            # 「已装脚本: （无）」= 扩展页面能读到、只是目标脚本没装（全新 profile，
+            # 或首次无头部署 installByCode 撞上 Broken pipe 没装上）。这种情况绝不能
+            # 只打日志放行 —— 否则浏览器空跑到收工，一整天零产出。这里主动补装一次：
+            # 校准发生在登录完成后的稳定无头环境，补装成功率远高于首次启动那一刻。
+            # 「拿不到扩展页面」「读不到脚本列表」属于 CDP/时序问题，补装只会徒增失败，
+            # 交给外层 3 次重试即可，不在这里补。
+            if "已装脚本" in detail and user_dir:
+                logger.info(f"  📦 账号 {name} 未装签到脚本（{detail}），从源站补装…")
+                if not _ensure_script_deploy(name, user_dir, port, run=False):
+                    logger.warning(f"  ⚠️ 账号 {name} 补装未完成，本轮可能空跑"
+                                   f"（详见上方「脚本猫部署」日志）")
+                    return False
+                st = sd.get_status(port, name_hint=SC_SCRIPT_NAME, ext_id=eid)
+                if not st.get("ok"):
+                    logger.warning(f"  ⚠️ 账号 {name} 补装后仍读不到脚本："
+                                   f"{st.get('detail') or '未知'}")
+                    return False
+                logger.info(f"  ✅ 账号 {name} 补装后已识别脚本 v{st.get('version')}")
+            else:
+                logger.warning(f"  ⚠️ 账号 {name} 读不到已装脚本版本：{detail or '未知'}")
+                return False
         cur = st.get("version")
         store = _source_script_version(sd)
         if not store:
@@ -5215,7 +5235,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if any(a in ("-h", "--help") for a in _argv):
         print(f"用法: python3 zy.py [--version | --update-script | --update-ext | --install-script | --script-status]\n"
-              f"  （zy.py v{__version__}，与脚本 @version 同步）\n"
+              f"  （zy.py v{__version__}；签到脚本版本在脚本猫里看，两者可单独发版）\n"
               "  不带参数            正常执行面板任务（启动浏览器→登录检查→运行脚本→收工）\n"
               "  -V, --version       打印版本号后退出（部署后核对用）\n"
               "  --update-script     手动把签到脚本更新到源站最新版（浏览器没在跑会临时拉起）\n"
