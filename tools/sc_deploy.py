@@ -59,7 +59,7 @@ sc_deploy.py — 脚本猫（ScriptCat）扩展 + 脚本「一键部署 / 更新
 """
 
 # 项目版本号：与 microsoft-rewards.user.js @version / zy.py 保持一致，便于部署核对。
-__version__ = "1.1.3"
+__version__ = "1.1.4"
 
 import argparse
 import atexit
@@ -772,35 +772,48 @@ _ALLOW_JS = r"""(async function(){
   // 站点访问 / 无痕 / 文件 URL / 错误收集：扩展详情页的这些开关以前靠人工点，
   // 这里一并程序化开启（字段不存在或旧版不支持就跳过，不影响主流程）。
   var misc = [];
+  // 逐项独立调用：老版 Chromium 遇到不支持的字段会整次 update 抛错，
+  // 打包成一次调用会连带其它本可成功的开关一起失败。
+  function setCfg(mid, patch, label){
+    return new Promise(function(res){
+      try {
+        var pp = Object.assign({extensionId: mid}, patch);
+        dp.updateExtensionConfiguration(pp, function(){
+          if (chrome.runtime.lastError) res({label: label, err: String(chrome.runtime.lastError.message || '')});
+          else res({label: label, ok: 1});
+        });
+      } catch(e) { res({label: label, err: String(e && e.message || e)}); }
+    });
+  }
   for (var m = 0; m < hits.length; m++) {
     var mid = hits[m].id;
     var minfo = await call(dp.getExtensionInfo.bind(dp), mid) || {};
-    var patch = {}, tried = [];
-    // Site access → "On all sites"（allUrlsAccess 在部分是对象 {isActive}，部分是 bool）
-    var aa = minfo.allUrlsAccess;
-    if (aa !== undefined) {
-      var aaActive = (typeof aa === 'object') ? !!aa.isActive : !!aa;
-      if (!aaActive) { patch.allUrlsAccess = true; tried.push('site'); }
+    var done = [], fail = [];
+    // Site access → "On all sites"。Chromium 官方字段是 hostAccess，值是枚举
+    // 'ON_ALL_SITES'（不是 bool）；旧版误用了不存在的字段名导致整次 update 抛错。
+    // 当前值读 permissions.runtimeHostPermissions。
+    var rhp = (minfo.permissions && minfo.permissions.runtimeHostPermissions) || {};
+    var ha = rhp.hostAccess;
+    var needSite = (ha !== undefined && ha !== 'ON_ALL_SITES') ||
+                   (ha === undefined && rhp.hasAllHosts === false);
+    if (needSite) {
+      var rs = await setCfg(mid, {hostAccess: 'ON_ALL_SITES'}, 'site');
+      if (rs.ok) done.push('site'); else fail.push('site(' + rs.err + ')');
     }
-    // Incognito / 文件 URL / 收集错误：兼容 bool 与 {isActive} 两种返回
+    // Incognito / 文件 URL / 收集错误：ExtensionInfo 里返回 {isEnabled,isActive}，
+    // 写入用 bool。逐项独立设置，某项不被老版支持不影响其它项。
     var flags = [['incognitoAccess','incognito'], ['fileAccess','fileUrls'], ['errorCollection','errors']];
     for (var f = 0; f < flags.length; f++) {
       var fk = flags[f][0], fv = minfo[fk];
-      if (fv === undefined) continue;
-      var fActive = (typeof fv === 'object') ? !!fv.isActive : !!fv;
-      if (!fActive) { patch[fk] = true; tried.push(flags[f][1]); }
+      var fActive = (typeof fv === 'object') ? !!(fv && fv.isActive) : !!fv;
+      if (!fActive) {
+        var patch = {}; patch[fk] = true;
+        var rf = await setCfg(mid, patch, flags[f][1]);
+        if (rf.ok) done.push(flags[f][1]); else fail.push(flags[f][1] + '(' + rf.err + ')');
+      }
     }
-    if (Object.keys(patch).length) {
-      try {
-        var pp = Object.assign({extensionId: mid}, patch);
-        var pr = await new Promise(function(res){
-          try { dp.updateExtensionConfiguration(pp, function(){ res({ok:1}); }); }
-          catch(e) { res({err:String(e && e.message || e)}); }
-        });
-        if (pr && pr.err) misc.push(hits[m].name + ": " + tried.join(",") + " 失败 " + pr.err);
-        else misc.push(hits[m].name + ": 已开 " + tried.join(","));
-      } catch(e) { misc.push(hits[m].name + ": " + tried.join(",") + " 异常 " + String(e)); }
-    }
+    if (done.length) misc.push(hits[m].name + ': 已开 ' + done.join(','));
+    if (fail.length) misc.push(hits[m].name + ': 不支持/失败 ' + fail.join(' | '));
   }
 
   // 重载一次：worker 被冻结/没在轮询时，光改权限它不会自己重新注册用户脚本

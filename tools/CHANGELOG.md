@@ -12,6 +12,30 @@
 
 ---
 
+## v1.1.4 · 2026-11-30（仅 sc_deploy.py：修正扩展开关自动化字段名）
+
+> 只改 `tools/sc_deploy.py`（5 个 py 版本号对齐到 1.1.4），**脚本本体不动，`@version` 仍为 1.0.9**，
+> 不需要重新发布脚本、不需要重建镜像。把新版 `sc_deploy.py` 同步进容器即可生效。
+
+- **改了什么**：`_ALLOW_JS` 里自动开启扩展详情页开关的逻辑。
+  - 站点访问（Site access → On all sites）：改用 Chromium 官方字段 `hostAccess: 'ON_ALL_SITES'`
+    （枚举字符串，非 bool），当前值读 `permissions.runtimeHostPermissions.hostAccess`。
+    v1.1.3 误用了不存在的 `allUrlsAccess:true`，整次 `updateExtensionConfiguration` 抛错。
+  - 四项开关改为逐项独立调用 `setCfg(mid, patch, label)`：老版 Chromium 遇到单个不支持字段
+    只让该项失败，不再连带 incognito / file URLs / Collect errors 一起失败。
+- **为什么改**：v1.1.3 虽加了自动化，但字段名错误导致整次调用抛错，Site access / Incognito /
+  file URLs / Collect errors 一直需要人工在 `chrome://extensions` 详情页手动打开。
+  字段定义取自 Chromium `tools/typescript/definitions/developer_private.d.ts`：
+  `ExtensionConfigurationUpdate` 合法字段为 `fileAccess` / `incognitoAccess` / `userScriptsAccess` /
+  `errorCollection` / `hostAccess`（`HostAccess` 枚举 `ON_CLICK` / `ON_SPECIFIC_SITES` / `ON_ALL_SITES`）。
+- **影响哪些文件**：`tools/sc_deploy.py`（`_ALLOW_JS` 常量 + 5 个 py 版本号）、CHANGELOG、release-notes。
+- **怎么验证**：部署日志出现 `· 扩展开关 ScriptCat: 已开 site,incognito,fileUrls,errors`（老版不支持项
+  会单独显示 `不支持/失败 <项>(<原因>)`，不再拖垮其它项）；截图里四项开关无需手动点即为开启态。
+- **检查**：`py_compile` 全过；`_ALLOW_JS` 常量字符串断言（hostAccess 枚举写入 / runtimeHostPermissions
+  读取 / 逐项 setCfg / 旧字段名已移除 / 三项 flag 保留）全过。
+
+---
+
 ## v1.1.3 · 2026-11-30（仅 sc_deploy.py：修复授权返回为空 + 扩展开关自动化）
 
 > 只改 `tools/sc_deploy.py`（5 个 py 版本号对齐到 1.1.3），**脚本本体不动，`@version` 仍为 1.0.9**，
