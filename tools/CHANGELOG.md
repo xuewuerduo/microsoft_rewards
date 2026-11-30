@@ -12,6 +12,27 @@
 
 ---
 
+## v1.1.5 · 2026-11-30（脚本本体：重新打开「桌面应用每周专属任务」）
+
+> **改了 `microsoft-rewards.user.js` 本体**，`@version` 1.0.9 → 1.1.5。
+> 这是自 1.0.9 以来第一次动脚本本体，需走发布链路：push main 后 Gitea raw 生效；
+> 下次 py 部署会比对到新版本并自动更新。py 工具链未改，仍是 1.1.4。
+
+- **改了什么**：把「桌面应用每周专属任务」（`Tasks.desktopWeekly`）从默认关闭改回开启。
+  - `UserConfig` 里 `Tasks.desktopWeekly.default`：`false` → `true`（新 profile 生效）
+  - 新增一次性迁移 `Config.policyApplied.v115`：把 GM 存储里已写死的 `Tasks.desktopWeekly`
+    显式写回 `true`（老 profile 生效）。只动这一个开关，不碰 intlDaily / Notice.bro / span，
+    带独立标记只跑一次，之后手动关掉不会被反复覆盖。
+- **为什么改**：v1.0.7 的一次性策略迁移曾把老 profile 的该开关写死成 false，
+  光改 UserConfig 默认值对已有 profile 不生效，必须补一条写回迁移。
+- **影响哪些文件**：`microsoft-rewards.user.js`（`@version`、`Tasks.desktopWeekly` 默认值、v115 迁移）。
+- **怎么验证**：脚本猫里脚本版本显示 v1.1.5；任务日志里 `doDesktopWeekly` 不再因开关关闭直接跳过，
+  出现桌面每周任务执行记录；面板「桌面应用每周专属任务」勾选为开。
+- **检查**：`node --check` 通过；版本/默认值/迁移标记三项断言通过。
+- 其余开关维持现状：国际版每日活动、浏览器通知仍默认关；搜索间隔仍 180 秒。
+
+---
+
 ## v1.1.4 · 2026-11-30（仅 sc_deploy.py：修正扩展开关自动化字段名）
 
 > 只改 `tools/sc_deploy.py`（5 个 py 版本号对齐到 1.1.4），**脚本本体不动，`@version` 仍为 1.0.9**，

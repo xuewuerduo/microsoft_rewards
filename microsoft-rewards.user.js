@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.0.9
+// @version      1.1.5
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -133,7 +133,7 @@ Tasks:
     desktopWeekly:
         title: 桌面应用每周专属任务
         type: checkbox
-        default: false
+        default: true
     monthly:
         title: 月度计划
         type: checkbox
@@ -259,6 +259,20 @@ const __scBgKeepAlive = (function() {
             if (GM_getValue(KEY, false)) return;
             const span = Number(GM_getValue("Config.span", 180)) || 180;
             if (span < 180) { try { GM_setValue("Config.span", 180); } catch (_) {} }
+            try { GM_setValue(KEY, true); } catch (_) {}
+        } catch (_) {}
+    })();
+
+    /* 一次性策略落地（v1.1.5）：重新打开「桌面应用每周专属任务」。
+       v1.0.7 曾把老 profile 的 Tasks.desktopWeekly 写死成 false，光改 UserConfig
+       的 default 不会生效（GM_getValue 里已有值），这里显式写回 true。
+       只动这一个开关，不碰 intlDaily / Notice.bro / span；
+       带独立版本标记，只跑一次，之后手动关掉不会被反复覆盖。 */
+    (() => {
+        const KEY = "Config.policyApplied.v115";
+        try {
+            if (GM_getValue(KEY, false)) return;
+            try { GM_setValue("Tasks.desktopWeekly", true); } catch (_) {}
             try { GM_setValue(KEY, true); } catch (_) {}
         } catch (_) {}
     })();
