@@ -14,7 +14,7 @@
 """
 
 # 项目版本号：与 microsoft-rewards.user.js @version / zy.py 保持一致，便于核对。
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 
 import argparse
 import json

@@ -188,7 +188,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 
 import os
 import re
@@ -1872,20 +1872,33 @@ def _ensure_script_deploy(name: str, user_dir: str, port: int, run: bool = False
         return False
     ext_dir = _scriptcat_ext_dir(user_dir)
     logger.info(f"🧩 检查账号 {name} 的脚本猫扩展/脚本（CDP {port}）...")
-    try:
-        res = sd.ensure_browser(
-            port,
-            ext_dir=ext_dir,
-            user_dir=user_dir,
-            script_id=SC_SCRIPT_ID,
-            name_hint=SC_SCRIPT_NAME,
-            grant=True,
-            run=run,
-            log=lambda m: logger.info("   " + str(m).strip()),
-        )
-    except Exception as e:
-        logger.warning(f"  ⚠️ 账号 {name} 脚本猫部署异常（不影响任务继续）: {e}")
-        return False
+    res = None
+    for attempt in range(3):
+        try:
+            res = sd.ensure_browser(
+                port,
+                ext_dir=ext_dir,
+                user_dir=user_dir,
+                script_id=SC_SCRIPT_ID,
+                name_hint=SC_SCRIPT_NAME,
+                grant=True,
+                run=run,
+                log=lambda m: logger.info("   " + str(m).strip()),
+            )
+            break
+        except Exception as e:
+            # CDP websocket 偶发 Broken pipe（扩展页面重载/连接抖动）。
+            # 旧版一次失败就放弃，连第 ⑤ 步 grant_cookie 都走不到，v1.1.1 的授权
+            # 修复永远没机会执行。这里重拿会话再试，三次都失败才放弃。
+            transient = ("Broken pipe" in str(e) or "Connection reset" in str(e)
+                         or "WebSocket" in str(e))
+            if transient and attempt < 2:
+                logger.warning(f"  ⚠️ 账号 {name} 部署 CDP 连接断开，重试 "
+                               f"{attempt + 1}/2: {e}")
+                time.sleep(2)
+                continue
+            logger.warning(f"  ⚠️ 账号 {name} 脚本猫部署异常（不影响任务继续）: {e}")
+            return False
 
     if res.get("ok"):
         if res.get("installed"):
@@ -4893,6 +4906,14 @@ def main():
                                     break
                                 time.sleep(2)
                             lr["pid"] = pid
+                            # 浏览器是全新进程：扩展页面会话与 service worker 上下文都
+                            # 重建了，Cookie 授权必须在新的 SW 里重新写入，否则脚本
+                            # 15:00 唤醒仍报「Cookie 读取被拒绝或超时」。
+                            try:
+                                _ensure_script_deploy(n, d, p, run=False)
+                            except Exception as e:
+                                logger.warning(f"  ⚠️ 账号 {n} 登录后重新部署失败"
+                                               f"（不影响任务继续）: {e}")
                             # 更新该账号在 browsers / _ACCOUNT_BROWSERS 中的信息
                             for bi in range(len(browsers)):
                                 if browsers[bi][0] == n:
