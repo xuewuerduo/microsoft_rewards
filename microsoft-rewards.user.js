@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.1.5
+// @version      1.1.7
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -8266,6 +8266,8 @@ const __scBgKeepAlive = (function() {
                 return { done: false, count: 0, total, waitMs: 0 };
             }
 
+            /* 上报前记下服务端回读到的分钟进度，作为「服务端认不认账」的基准。 */
+            const beforeMin = Number(st.serverMin) || 0;
             const res = await API.reportEdgeActivity({ offerid: st.offerid, type: st.type, region });
             const code = (res && typeof res.code === "number") ? res.code : -1;
             if (code !== 0) {
@@ -8291,6 +8293,18 @@ const __scBgKeepAlive = (function() {
                 this.save(st);
                 this.notifyDone(st);
                 return { done: true, count: total, total, waitMs: 30 * 60 * 1000 };
+            }
+            /* 止损：上报已被接受（code=0，非失败），但服务端分钟进度一点没涨。
+               说明这个活动对当前账号/地区不认账，继续上报只是白刷接口 ——
+               当天直接放弃，明天 state() 按日期自然重置后自动重试。
+               ⚠ 只在确实读到了服务端 promo 时才判，避免「服务端没返回」被误判成不认账。 */
+            const afterMin = Number(st.serverMin) || 0;
+            if (afterPromo && afterMin <= beforeMin) {
+                st.giveUp = true;
+                st.sync = Date.now();
+                this.save(st);
+                Utils.log("🟡", `Edge 浏览连签：上报已被接受，但服务端进度未推进（${afterMin}/${EDGE.TARGET_MINUTES} 分钟）—— 判定活动不认账，今日放弃（明日自动重试）`);
+                return { done: false, skipped: true, count: st.count, total, waitMs: 6 * 60 * 60 * 1000 };
             }
             this.save(st);
             return {
