@@ -12,6 +12,27 @@
 
 ---
 
+## v1.1.7 · 2026-12-01（仅 zy.py：任务完成后无条件关闭浏览器）
+
+> 只改 `tools/zy.py`（版本号 1.1.6 → 1.1.7），**脚本本体不动（`@version` 仍 1.1.7）**。
+> 把新版 `zy.py` 同步进容器即可生效，不需要重新发布脚本、不需要重建镜像。
+
+- **改了什么**：
+  - `_ACCOUNT_BROWSERS` 登记/更新时补上 `user_dir`（3 处），账号完成回调 `close_browser()` 不再拿到 `None`；
+    即使登记缺路径，也按账号名兜底拼出 `/data/profiles/user-<账号>`。
+  - 关闭后复查 `get_running_pid()`，仍有残留就按 profile 精确清理。
+  - `main()` 的 `finally` 改为**无条件**关闭全部浏览器（去重合并 `_ACCOUNT_BROWSERS` + `browsers`），
+    不再看 `CLOSE_AFTER`；收工通知文案改为「已全部关闭」。
+- **为什么改**：完成回调以前只存了 pid/port，没存 `user_dir`，`close_browser(None, port)` 在 CDP
+  连不上时既找不到进程树、`kill_all_for_profile(None)` 又被异常吞掉 —— 用户看到「任务完成了但浏览器还开着」。
+- **影响文件**：`tools/zy.py`、`tools/CHANGELOG.md`、`tools/release-notes/v1.1.7-zy.md`。
+- **怎么验证**：账号完成日志出现 `✅ 账号 X 任务全部完成 → 关闭它的浏览器`；
+  进程退出前出现 `🚪 任务结束，正在关闭全部浏览器（CLOSE_AFTER 不再控制收尾）...`
+  和 `🎉 任务结束`，通知为「浏览器已全部关闭」。完成后用 `pgrep -af user-data-dir` 应查不到残留。
+- **检查**：`py_compile` 通过；两种登记形态（缺/含 user_dir）的完成回调参数断言通过。
+
+---
+
 ## v1.1.7 · 2026-12-01（脚本本体：Edge 连签不认账即当日放弃）
 
 > 只改 `microsoft-rewards.user.js`（`@version` 1.1.5 → 1.1.7），py 工具链不动（仍 1.1.6）。

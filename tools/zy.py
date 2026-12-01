@@ -112,6 +112,8 @@
                                 ② 脚本报「今日所选任务已全部完成…休眠」；③ 全部账号完成后的收尾。
                                 每个账号独立关闭，全关完主循环立刻结束，不挂到收工时刻。
                                 设 0 = 单账号完成时不立刻关（留到全部完成后的收尾），排查用。
+                                ⚠️ 不管这个值怎么设，任务进程退出前都会无条件关闭全部浏览器
+                                （v1.1.7 起，不再看 CLOSE_AFTER）。
  可选 SC_IDLE_CLOSE_MIN        连续多少分钟一条脚本日志都没有，就关掉该账号的浏览器（默认 0=不启用）。
                                 设成 120 这类值时：只在「②自动修复也救不回来」之后才动手，
                                 关掉后该账号按「未完成」处理，其余账号照跑；全部收尾后
@@ -188,7 +190,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.1.6"
+__version__ = "1.1.7"
 
 import os
 import re
@@ -252,7 +254,8 @@ logger = logging.getLogger()
 # 脚本内部参数（一般无需修改；可用朱雀任务级环境变量覆盖）
 CHROME_USER_DATA_BASE = os.getenv("ZHUQUE_CHROME_USER_DATA", "/data/profiles")
 STATE_FILE = os.getenv("ZHUQUE_STATE_FILE", "/app/data/chrome-browser-state.json")
-CLOSE_AFTER = True          # 到期后是否关闭浏览器
+# 兼容旧配置读取；v1.1.7 起任务结束一律关闭浏览器，这个开关不再控制收尾
+CLOSE_AFTER = True
 RANDOM_DELAY = 0            # 任务开始时随机延迟上限秒数（0=不延迟）
 
 # ⏰ 运行时段（把「脚本猫」里的时间段配置搬到这里，没进时段就不启动浏览器，省资源）
@@ -1006,12 +1009,24 @@ def _on_account_done(name, data, reason="任务全部完成", ok=True):
         info = _ACCOUNT_BROWSERS.get(name)
     if info and (info.get("port") or info.get("pid")):
         delay = max(0, SC_CLOSE_DELAY)
+        # v1.1.7 修复：这里以前只从 _ACCOUNT_BROWSERS 取 pid/port，没存 user_dir，
+        # 于是 close_browser(None, port) 在 CDP 可用时侥幸能关，CDP 一连不上就
+        # 连 profile 进程都找不到 —— 用户看到的是「任务完成了浏览器还开着」。
+        # 先取登记值，再按账号名兜底拼出 profile 路径，确保 100% 有关闭目标。
+        user_dir = info.get("user_dir") or os.path.join(
+            CHROME_USER_DATA_BASE, f"user-{name}")
+        port = info.get("port") or 0
 
         def _close_later():
             logger.info(f"✅ 账号 {name} {reason} → 关闭它的浏览器"
                         + (f"（先等 {delay} 秒让脚本收尾）" if delay else ""))
             try:
-                close_browser(info.get("user_dir"), info.get("port"))
+                close_browser(user_dir, port)
+                # close_browser 内部已按 profile 精确清理；这里再查一次，
+                # 防止 CDP 只关掉了页面而浏览器主进程还赖着不走。
+                if user_dir and get_running_pid(user_dir):
+                    logger.warning(f"  ⚠️ 账号 {name} 浏览器仍未退出，补做 profile 精确清理")
+                    kill_all_for_profile(user_dir)
             except Exception as e:
                 logger.debug(f"  关闭 {name} 浏览器异常: {e}")
 
@@ -4848,8 +4863,10 @@ def main():
 
         browsers.append((name, user_dir, pid, port, result))
         # 登记账号 → 浏览器（供任务完成后关闭对应浏览器）
+        # user_dir 必须带上：close_browser 靠它精确匹配 profile 进程树，缺了就只能
+        # 赌 CDP 一定连得上（v1.1.7 修复）。
         with _ACCOUNT_LOCK:
-            _ACCOUNT_BROWSERS[name] = {"pid": pid, "port": port}
+            _ACCOUNT_BROWSERS[name] = {"pid": pid, "port": port, "user_dir": user_dir}
         # 「脚本没跑」告警的计时起点（浏览器就绪时开始算宽限期）
         with _NORUN_LOCK:
             _WATCH_START[name] = time.time()
@@ -4920,7 +4937,7 @@ def main():
                                     browsers[bi] = (n, d, pid, p, lr)
                                     break
                             with _ACCOUNT_LOCK:
-                                _ACCOUNT_BROWSERS[n] = {"pid": pid, "port": p}
+                                _ACCOUNT_BROWSERS[n] = {"pid": pid, "port": p, "user_dir": d}
                         else:
                             lr["pid"] = get_running_pid(d)
                         login_results[n] = lr
@@ -4965,7 +4982,7 @@ def main():
                                 browsers[bi] = (n, d, pid, p, lr)
                                 break
                         with _ACCOUNT_LOCK:
-                            _ACCOUNT_BROWSERS[n] = {"pid": pid, "port": p}
+                            _ACCOUNT_BROWSERS[n] = {"pid": pid, "port": p, "user_dir": d}
                     # 通知该账号登录结果
                     if lr.get("ok"):
                         lr_reason = lr.get("reason", "")
@@ -5068,10 +5085,25 @@ def main():
                 _print_run_status(why="任务结束")
             except Exception:
                 pass
-        if CLOSE_AFTER or _TERMINATED:
-            logger.info("🚪 任务结束，正在关闭全部浏览器...")
-            for name, user_dir, pid, port, result in browsers:
-                close_browser(user_dir, port)
+        # v1.1.7：任务结束一律关闭浏览器，不再看 CLOSE_AFTER。
+        # 账号完成回调里的定时关闭可能还在等 SC_CLOSE_DELAY，这里兜底把全部
+        # profile 关干净；_ACCOUNT_BROWSERS 里是登录切换后的最新 pid/port。
+        logger.info("🚪 任务结束，正在关闭全部浏览器（CLOSE_AFTER 不再控制收尾）...")
+        targets = {}
+        for info in _ACCOUNT_BROWSERS.values():
+            ud = info.get("user_dir")
+            if ud:
+                targets[ud] = info.get("port") or 0
+        for _n, _d, _pid, _pt, _r in browsers:
+            if _d:
+                targets[_d] = targets.get(_d) or _pt
+        for ud, pt in targets.items():
+            try:
+                close_browser(ud, pt)
+                if get_running_pid(ud):
+                    kill_all_for_profile(ud)
+            except Exception as e:
+                logger.warning(f"  ⚠️ 关闭 {ud} 失败: {e}")
         # 任务结束，确保桌面（labwc/wayvnc/websockify）被拆除，回到无头默认态
         try:
             stop_desktop()
@@ -5083,7 +5115,7 @@ def main():
             except Exception:
                 pass
         logger.info("🎉 任务结束")
-        send("【浏览器任务】", f"任务结束，{len(browsers)} 个账号浏览器已处理")
+        send("【浏览器任务】", f"任务结束，{len(browsers)} 个账号浏览器已全部关闭")
 
 
 # ==============================
