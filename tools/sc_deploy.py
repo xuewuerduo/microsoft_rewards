@@ -59,7 +59,7 @@ sc_deploy.py — 脚本猫（ScriptCat）扩展 + 脚本「一键部署 / 更新
 """
 
 # 项目版本号：与 microsoft-rewards.user.js @version / zy.py 保持一致，便于部署核对。
-__version__ = "1.1.4"
+__version__ = "1.1.6"
 
 import argparse
 import atexit
@@ -2272,10 +2272,45 @@ def update_script(port, script_id=DEFAULT_SCRIPT_ID, name_hint=SCRIPT_NAME_HINT,
         out["store"] = store_ver
         name_hint = meta_name(code, name_hint)
         log("    · 源站最新：v%s" % store_ver)
+
+        # ① 首选：installByCode 带 uuid 覆盖重装（首次部署同一条路，已验证可靠）。
+        #    旧路径依赖脚本猫「静默更新」开关，而该开关写 storage.sync 常失败
+        #    （老版 Chromium / 无头 profile），checkScriptUpdate 只标记不安装，
+        #    表现就是「源站 v1.1.5 / 当前 v1.0.9」反复重试仍不变。直接覆盖可绕开该开关。
+        log("    · 直接覆盖安装源站代码（installByCode + uuid）…")
+        ok_ins, data_ins = call(sess, "installByCode",
+                                {"uuid": uuid, "code": code, "upsertBy": "user"},
+                                timeout_ms=180000)
+        final = before
+        if ok_ins:
+            time.sleep(0.8)
+            h2, _ = find_script(sess, name_hint)
+            final = script_ver(h2) if h2 else final
+            # 覆盖后默认 status=2（关闭），确保重新启用
+            if h2 and h2.get("status") != 1:
+                enable_script(sess, h2.get("uuid") or uuid)
+                log("    · 已重新启用脚本")
+        out["after"] = final
+        out["changed"] = (final != before)
+        out["ok"] = (final == store_ver)
+        if out["ok"]:
+            # installByCode 覆盖后更新地址会被清空，补回 Gitea raw，
+            # 否则脚本猫自带的「检查更新」以后不知道去哪查（同首次部署收尾）。
+            try:
+                su_url = store_script_url(script_id, name_hint)
+                call(sess, "setCheckUpdateUrl",
+                     {"uuid": uuid, "checkUpdate": True, "checkUpdateUrl": su_url})
+            except Exception:
+                pass
+            log("    · 覆盖安装成功：v%s → v%s" % (before, final))
+            return out
+        log("    [!] 直接覆盖安装未生效（%s），回退到静默更新路径…"
+            % (("installByCode 失败: %s" % str(data_ins)[:160]) if not ok_ins
+               else ("版本仍为 v%s" % final)))
     finally:
         sess.close()
 
-    # 必须开着静默更新，否则检查更新只会「标记有新版」而不安装
+    # ② 兜底：脚本猫「检查更新 → 静默安装」（需静默更新开关已开）
     ok_cfg, changed_cfg = set_silent_update(port, ext_id=ext_id, log=log)
     if ok_cfg and changed_cfg:
         reload_ext(port, ext_id, log=log)
@@ -2301,7 +2336,7 @@ def update_script(port, script_id=DEFAULT_SCRIPT_ID, name_hint=SCRIPT_NAME_HINT,
             out["detail"] = "检查更新失败: %s" % str(data)[:200]
             return out
 
-        final = before
+        final = out.get("after") or before
         for i in range(poll_times):
             time.sleep(poll_gap)
             h2, _ = find_script(sess, name_hint)
@@ -2313,7 +2348,7 @@ def update_script(port, script_id=DEFAULT_SCRIPT_ID, name_hint=SCRIPT_NAME_HINT,
                 break
         out["after"] = final
         out["changed"] = (final != before)
-        out["ok"] = (final == store_ver) or (final == before and before == store_ver)
+        out["ok"] = (final == store_ver)
 
         # 更新后仍要确保是启用状态
         h2, _ = find_script(sess, name_hint)
