@@ -96,11 +96,8 @@
  可选 SC_EXT_MIRROR            GitHub 下载加速站，逗号分隔，按顺序试
                                 （默认 https://ghfast.top/,https://ghproxy.net/,
                                  https://gh-proxy.com/ ；置空或 off=只直连）
- 可选 DINGTALK_WEBHOOK         面板侧钉钉机器人 webhook（整条 URL 或只填 access_token；
-                                已内置面板专用 token，优先级：环境变量 > 内置值）
- 可选 DINGTALK_SECRET          加签密钥 SEC...（留空 = 关键词/IP 白名单模式，无需签名）
- 可选 DINGTALK_KEYWORD         关键词模式的词（正文没有时自动补一行 #关键词）
-                                脚本本体用另一个机器人（脚本内 Notice.dingding 配置），两边互不干扰
+ 通知方式                      统一走朱雀面板的 notify.send（渠道在面板配置），
+                                本脚本不写 webhook；面板未注入时降级为仅打印日志
  可选 SC_EXT_LATEST_TTL        「线上最新版」查询缓存秒数（默认 1800）
  可选 SC_EXT_PREP_MIN_GAP      启动预检与开跑前复核的最小间隔秒数（默认 300；
                                 间隔内直接复用启动时的结果，不重查 GitHub、不重下包）
@@ -195,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.1.8"
+__version__ = "1.1.9"
 
 import os
 import re
@@ -209,8 +206,6 @@ import signal
 import socket
 import struct
 import base64
-import hashlib
-import hmac
 import threading
 import concurrent.futures
 import urllib.request
@@ -220,7 +215,7 @@ import shlex
 import sqlite3
 import logging
 from pathlib import Path
-from urllib.parse import urlparse, quote
+from urllib.parse import urlparse
 from datetime import datetime, timedelta
 
 # ==============================
@@ -229,95 +224,34 @@ from datetime import datetime, timedelta
 #    浏览器通过 --ozone-platform=wayland 原生渲染，无需 X11 DISPLAY。
 # ==============================
 
-# 朱雀通知兼容（朱雀在执行任务时注入 PYTHONPATH，自动生成 helpers/notify.py，
-# 故 `from notify import send` 可直接使用；未注入时主动探测 helpers 路径，
-# 实在找不到则降级为仅打印）
+# ── 朱雀面板通知 ────────────────────────────────────────────────────────────
+# 面板执行任务时会注入 PYTHONPATH 并生成 helpers/notify.py，直接 `from notify import send`
+# 即走面板里配置的通知渠道（钉钉/企微/飞书等都在面板维护），本脚本不再写死 webhook。
+# 未注入时主动探测常见 helpers 路径；仍找不到就只打日志，绝不拖垮任务。
+_PANEL_NOTIFY = None
 try:
-    from notify import send
+    from notify import send as _PANEL_NOTIFY
 except ImportError:
     try:
         for _p in ("/app/data/helpers", "/data/helpers"):
             if _p not in sys.path and os.path.isdir(_p):
                 sys.path.append(_p)
-        from notify import send
+        from notify import send as _PANEL_NOTIFY
     except ImportError:
-        def send(title, content):
-            print(f"[通知] {title}\n{content}")
+        pass
 
-# 通知通道异常（如外部 notify 命令缺失）绝不能拖垮签到任务 → 统一容错包装
-_send_impl = send
+NOTIFY_SOURCE = "朱雀面板通知" if _PANEL_NOTIFY else "仅日志（面板未注入 notify）"
 
 
 def send(title, content):
-    try:
-        _send_impl(title, content)
-    except Exception as e:
-        print(f"[通知] {title}（通知通道异常: {e}）")
-    # 钉钉是补充通道：任何异常都只打日志，绝不影响签到任务
-    try:
-        _dingtalk_send(title, content)
-    except Exception as e:
-        print(f"[通知] 钉钉推送异常（不影响任务）: {e}")
-
-
-# ── 钉钉通知（面板/zy.py 专用机器人，与脚本本体的机器人分开）──────────────
-# 面板环境变量优先级高于内置缺省值：
-#   DINGTALK_WEBHOOK  完整 webhook URL，或只填 access_token
-#   DINGTALK_SECRET   加签密钥 SEC...（留空 = 关键词/IP 白名单模式）
-#   DINGTALK_KEYWORD  关键词模式时自动补到正文里的词（正文已有就不重复补）
-DINGTALK_BASE_URL = "https://oapi.dingtalk.com/robot/send?access_token="
-DINGTALK_WEBHOOK = os.getenv(
-    "DINGTALK_WEBHOOK",
-    DINGTALK_BASE_URL + "02630f6c2fe2aa8617329e2268904dbcf52f7c5b3f00a14561df39843cc035c2",
-).strip()
-if DINGTALK_WEBHOOK and not DINGTALK_WEBHOOK.lower().startswith("http"):
-    DINGTALK_WEBHOOK = DINGTALK_BASE_URL + DINGTALK_WEBHOOK
-DINGTALK_SECRET = os.getenv("DINGTALK_SECRET", "").strip()
-DINGTALK_KEYWORD = os.getenv("DINGTALK_KEYWORD", "").strip()
-DINGTALK_RATE_MAX = 20          # 钉钉官方限制：每机器人每分钟最多 20 条，超了限流 10 分钟
-_dingtalk_sent_at = []
-_dingtalk_lock = threading.Lock()
-
-
-def _dingtalk_sign_url(url: str, secret: str) -> str:
-    """按钉钉要求现算签名：HmacSHA256(ts + '\\n' + secret, secret) → Base64 → URL 编码。"""
-    ts = str(int(time.time() * 1000))
-    raw = hmac.new(secret.encode("utf-8"), (ts + "\n" + secret).encode("utf-8"),
-                   hashlib.sha256).digest()
-    sign = quote(base64.b64encode(raw).decode("ascii"), safe="")
-    return url + ("&" if "?" in url else "?") + f"timestamp={ts}&sign={sign}"
-
-
-def _dingtalk_send(title, content):
-    if not DINGTALK_WEBHOOK:
+    """统一走朱雀面板通知；任何异常只打日志，不影响签到任务。"""
+    if _PANEL_NOTIFY is None:
+        print(f"[通知] {title}\n{content}")
         return
-    now = time.time()
-    with _dingtalk_lock:
-        _dingtalk_sent_at[:] = [t for t in _dingtalk_sent_at if now - t < 60]
-        if len(_dingtalk_sent_at) >= DINGTALK_RATE_MAX:
-            print("[通知] 钉钉本分钟已发 20 条，跳过本条（避免限流 10 分钟）")
-            return
-        _dingtalk_sent_at.append(now)
-
-    text = f"## {title}\n\n{content}"
-    if DINGTALK_KEYWORD and DINGTALK_KEYWORD not in text:
-        text += f"\n\n# {DINGTALK_KEYWORD}"
-    target = _dingtalk_sign_url(DINGTALK_WEBHOOK, DINGTALK_SECRET) if DINGTALK_SECRET else DINGTALK_WEBHOOK
-    body = {"msgtype": "markdown", "markdown": {"title": str(title), "text": text}}
-    req = urllib.request.Request(
-        target,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        raw = resp.read().decode("utf-8", "replace")
     try:
-        rst = json.loads(raw)
-        if rst.get("errcode") != 0:
-            print(f"[通知] 钉钉返回错误: {raw}")
-    except Exception:
-        print(f"[通知] 钉钉返回无法解析: {raw[:200]}")
+        _PANEL_NOTIFY(title, content)
+    except Exception as e:
+        print(f"[通知] {title}（面板通知异常: {e}）")
 
 
 # 日志
@@ -4618,8 +4552,7 @@ def main():
                 f"  RUN_DEADLINE = {RUN_DEADLINE or '取时段末点'}"
                 f"  RUN_MIN_SECONDS = {_fmt_dur(RUN_MIN_SECONDS)}")
     logger.info(f"  CLOSE_AFTER = {CLOSE_AFTER}")
-    logger.info(f"  钉钉通知 = {'已配置' if DINGTALK_WEBHOOK else '未配置'}"
-                f"（{('加签' if DINGTALK_SECRET else ('关键词' if DINGTALK_KEYWORD else '关键词/IP白名单'))}）")
+    logger.info(f"  通知通道 = {NOTIFY_SOURCE}（渠道配置在朱雀面板）")
     logger.info(f"  CDP_BASE_PORT = {CDP_BASE_PORT}")
     logger.info(f"  HEADLESS_MODE = {HEADLESS_MODE}  DESKTOP_ENABLE = {DESKTOP_ENABLE}")
     if SC_IDLE_CLOSE_MIN > 0:
