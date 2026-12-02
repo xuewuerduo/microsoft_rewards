@@ -12,6 +12,28 @@
 
 ---
 
+## v1.1.8 · 2026-12-02（脚本本体 + zy.py：钉钉通知，支持三种安全设置）
+
+> `microsoft-rewards.user.js` `@version` 1.1.7 → 1.1.8；`tools/zy.py` 1.1.7 → 1.1.8。
+> 脚本本体走 Gitea raw 发布链路；zy.py 同步进容器覆盖即可，无需重建镜像。
+
+- **改了什么**：
+  - JS：`Notice.dingding` 除了裸 token / 完整 webhook，还支持 JSON
+    `{"token":"...","secret":"SEC...","keyword":"..."}` 和 `token|secret|keyword` 简写；
+    加签用纯 JS SHA-256 + HMAC 现算 `timestamp`/`sign`（不依赖 `crypto.subtle`），关键词缺失时自动补一行。
+    缺省填入用户提供的**脚本专用** token。
+  - zy.py：`send()` 增加钉钉通道，缺省填入用户提供的**面板专用** token；
+    支持 `DINGTALK_WEBHOOK` / `DINGTALK_SECRET` / `DINGTALK_KEYWORD` 面板环境变量覆盖，
+    加签计算、关键词补齐、每分钟 20 条限流，任何失败只打日志不影响任务。
+- **为什么改**：用户希望任务完成/异常（JS）与启动、账号完成、收工（zy.py）都能进钉钉；
+  钉钉要求关键词、加签或 IP 白名单三选一，旧代码只支持裸 token，加签机器人会返回 `310000 sign not match`。
+- **影响文件**：`microsoft-rewards.user.js`、`tools/zy.py`、CHANGELOG、release-notes/v1.1.8.md。
+- **怎么验证**：JS 签名与 Python `hmac` 对同一时间戳结果一致；zy.py 模拟 POST 验证默认 token、
+  markdown 正文、关键词补齐、加签 URL 全部通过。
+- **安全提示**：两个 token 已写进源码，会随仓库同步；如仓库有他人可读，请在钉钉后台轮换并改用环境变量/菜单覆盖。
+
+---
+
 ## v1.1.7 · 2026-12-01（仅 zy.py：任务完成后无条件关闭浏览器）
 
 > 只改 `tools/zy.py`（版本号 1.1.6 → 1.1.7），**脚本本体不动（`@version` 仍 1.1.7）**。

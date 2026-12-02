@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.1.7
+// @version      1.1.8
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -659,10 +659,119 @@ const __scBgKeepAlive = (function() {
             body: (time, text) => ({ "group": "rewards", "icon": "https://rewards.bing.com/rewards.png", "title": GM_info.script.name, "markdown": `\n ${text}` }) },
     ];
 
+    /* 脚本侧钉钉机器人（用户提供，2026-12-02）。面板/zy.py 用另一个 token，
+       两边分开，避免互相刷屏。菜单里配置的值优先，这里只是缺省值。 */
+    const DINGTALK_DEFAULT_TOKEN = "c81e2a2271ba4f5f117f9c8dc2515716c29860cfdae86a4cfc6dd64b51c960df";
+
+    // ==DINGTALK_SIGN_BEGIN==
+    /* 钉钉加签：HmacSHA256(timestamp + "\n" + secret, secret) → Base64 → urlEncode。
+       不用 crypto.subtle：ScriptCat 后台页/无头 profile 里它不一定可用。
+       纯 JS SHA-256 + HMAC，仅在配置了 secret 时才调用。 */
+    function _dtSha256(bytes) {
+        const K = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+        ];
+        const rotr = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
+        const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+        const padded = Math.ceil((bytes.length + 9) / 64) * 64;
+        const buf = new Uint8Array(padded);
+        buf.set(bytes);
+        buf[bytes.length] = 0x80;
+        const dv = new DataView(buf.buffer);
+        const bits = bytes.length * 8;
+        dv.setUint32(padded - 8, Math.floor(bits / 0x100000000), false);
+        dv.setUint32(padded - 4, bits >>> 0, false);
+        const w = new Uint32Array(64);
+        for (let off = 0; off < padded; off += 64) {
+            for (let j = 0; j < 16; j++) w[j] = dv.getUint32(off + j * 4, false);
+            for (let j = 16; j < 64; j++) {
+                const x = w[j - 15], y = w[j - 2];
+                const s0 = (rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3)) >>> 0;
+                const s1 = (rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10)) >>> 0;
+                w[j] = (w[j - 16] + s0 + w[j - 7] + s1) >>> 0;
+            }
+            let [a, b, c, d, e, f, g, h] = H;
+            for (let j = 0; j < 64; j++) {
+                const S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+                const ch = ((e & f) ^ ((~e) & g)) >>> 0;
+                const t1 = (h + S1 + ch + K[j] + w[j]) >>> 0;
+                const S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+                const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+                const t2 = (S0 + maj) >>> 0;
+                h = g; g = f; f = e; e = (d + t1) >>> 0;
+                d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+            }
+            H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0;
+            H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+            H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0;
+            H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+        }
+        const out = new Uint8Array(32);
+        const odv = new DataView(out.buffer);
+        H.forEach((v, i) => odv.setUint32(i * 4, v, false));
+        return out;
+    }
+
+    function _dtHmacSha256Base64(msg, secret) {
+        const enc = new TextEncoder();
+        let key = enc.encode(secret);
+        if (key.length > 64) key = _dtSha256(key);
+        const block = new Uint8Array(64);
+        block.set(key);
+        const ipad = new Uint8Array(64), opad = new Uint8Array(64);
+        for (let i = 0; i < 64; i++) { ipad[i] = block[i] ^ 0x36; opad[i] = block[i] ^ 0x5c; }
+        const m = enc.encode(msg);
+        const inner = new Uint8Array(64 + m.length);
+        inner.set(ipad); inner.set(m, 64);
+        const ih = _dtSha256(inner);
+        const outer = new Uint8Array(96);
+        outer.set(opad); outer.set(ih, 64);
+        const oh = _dtSha256(outer);
+        let bin = "";
+        for (const b of oh) bin += String.fromCharCode(b);
+        return btoa(bin);
+    }
+
+    function _dtSignedUrl(url, secret) {
+        const ts = String(Date.now());
+        const sign = encodeURIComponent(_dtHmacSha256Base64(`${ts}\n${secret}`, secret));
+        return `${url}${url.indexOf("?") >= 0 ? "&" : "?"}timestamp=${ts}&sign=${sign}`;
+    }
+
+    /* 钉钉配置三种写法：
+       ① access_token（裸 token；关键词/IP 白名单模式）
+       ② 完整 webhook URL（同样用于关键词/IP 白名单）
+       ③ JSON：{"token":"...","secret":"SEC...","keyword":"关键词"}（加签，关键词可选）
+       也兼容 "token|SECxxx|关键词" 的简写。 */
+    function _dtParseConfig(raw) {
+        const s = String(raw || "").trim();
+        if (!s) return {};
+        if (s.charAt(0) === "{") {
+            try {
+                const o = JSON.parse(s);
+                return { token: o.token || o.access_token || "", secret: o.secret || "", keyword: o.keyword || "" };
+            } catch (_) { return { token: s }; }
+        }
+        if (s.indexOf("|") >= 0) {
+            const p = s.split("|");
+            return { token: (p[0] || "").trim(), secret: (p[1] || "").trim(), keyword: (p[2] || "").trim() };
+        }
+        return { token: s };
+    }
+    // ==DINGTALK_SIGN_END==
+
     const Webhooks = WEBHOOK_PLATFORMS.map(p => ({
         name: p.name,
         url: p.url,
-        key: GM_getValue(p.config, false),
+        key: GM_getValue(p.config, p.config === "Notice.dingding" ? DINGTALK_DEFAULT_TOKEN : false),
         get msg() { return p.body(new Date().toLocaleString(), RewardsAuto.state.sendMSG); }
     }));
 
@@ -798,15 +907,29 @@ const __scBgKeepAlive = (function() {
             await Promise.all(Webhooks.map(async (i) => {
                 if (!i.key) return;
                 const safeKey = String(i.key).trim();
-                const targetUrl = safeKey.startsWith("http") ? safeKey : i.url + safeKey;
+                let targetUrl = safeKey;
+                let cfg = {};
+                if (i.name === "钉钉") {
+                    cfg = _dtParseConfig(safeKey);
+                    const token = cfg.token || safeKey;
+                    targetUrl = /^https?:\/\//i.test(token) ? token : i.url + token;
+                    if (cfg.secret) targetUrl = _dtSignedUrl(targetUrl, cfg.secret);
+                } else if (!/^https?:\/\//i.test(safeKey)) {
+                    targetUrl = i.url + safeKey;
+                }
+                const body = i.msg;
+                if (i.name === "钉钉" && cfg.keyword && body.markdown) {
+                    const txt = String(body.markdown.text || "");
+                    if (txt.indexOf(cfg.keyword) < 0) body.markdown.text = `${txt}\n\n# ${cfg.keyword}`;
+                }
                 try {
                     const result = await this.xhr({
                         method: "POST",
                         url: targetUrl,
                         headers: { "content-type": "application/json; charset=UTF-8" },
-                        data: JSON.stringify(i.msg),
+                        data: JSON.stringify(body),
                     });
-                    if (result) GM_log(`🔵 「${i.name}」消息推送完成`);
+                    if (result) GM_log(`🔵 「${i.name}」消息推送完成${cfg.secret ? "（已加签）" : ""}`);
                 } catch (e) {
                     GM_log(`🔴 「${i.name}」消息推送出错: ${e.message}`);
                 }
@@ -10573,7 +10696,7 @@ const __scBgKeepAlive = (function() {
     GM_registerMenuCommand("🔔 配置通知接口", async () => {
         const configNames = [
             { key: "Notice.wework", name: "企业微信 Webhook", hint: "群机器人webhook key" },
-            { key: "Notice.dingding", name: "钉钉机器人 Access Token", hint: "不加签，关键词需包含 #" },
+            { key: "Notice.dingding", name: "钉钉机器人 Access Token", hint: "默认已配脚本专用 token；加签填 JSON：{\"token\":\"...\",\"secret\":\"SEC...\",\"keyword\":\"关键词\"}" },
             { key: "Notice.feishu", name: "飞书机器人 Webhook", hint: "不加签，关键词需包含 #" },
             { key: "Notice.pushme", name: "PushMe Key", hint: "push.i-i.me 推送key" },
             { key: "Notice.bark", name: "Bark Key", hint: "bark.day.app 推送key" }
