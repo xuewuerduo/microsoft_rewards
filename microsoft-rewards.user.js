@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.1.8
+// @version      1.2.0
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -438,6 +438,9 @@ const __scBgKeepAlive = (function() {
             pcMax: 90,
             readProgress: 0,
             readMax: 30,
+            /* readProgress 属于哪一天。跨轮/跨天要靠它区分：
+               昨天的 30/30 不能冒充今天的进度，今天的 24 也不该被面板回读的 0 盖掉。 */
+            readDay: 0,
             sendMSG: "",
             lastSearchProgress: -1,
             restrictedTimes: 0,
@@ -9013,6 +9016,14 @@ const __scBgKeepAlive = (function() {
             let cur = progress.progress;
             let max = progress.max;
             Utils.log("📖", `阅读进度: ${cur}/${max}`);
+            /* 一进来就先把服务端进度落到 state：本轮可能一篇都不读（到点交班、
+               配额已满、或三篇连续不计数），而汇总那一步会重新查面板、偶尔回读 0。
+               这时这里记下的值就是唯一可信来源，否则摘要会退回 0/30。 */
+            if (cur > 0) {
+                RewardsAuto.state.readProgress = cur;
+                RewardsAuto.state.readMax = max;
+                RewardsAuto.state.readDay = RewardsAuto.state.dateNowNum;
+            }
             if (cur >= max) {
                 this.readDate = RewardsAuto.state.dateNowNum;
                 /* 把服务端读到的进度写回 state：汇总里的「📋 阅读 x/y」读的是
@@ -9083,6 +9094,15 @@ const __scBgKeepAlive = (function() {
                     break;
                 }
             }
+            /* 中途进度也要落盘：汇总那一步（API.getRewardsInfo）会重新查面板，
+               接口偶尔回读 0，不落盘就会把今天已读的 24 篇显示成 0 ——
+               2026-12-04 的汇总就是这样报出「阅读 0/30、还差 1 项」的。
+               日期单独记 readDay，跨天不作数，避免昨天的 30/30 冒充今天。 */
+            if (successCount > 0 && cur > 0) {
+                RewardsAuto.state.readProgress = cur;
+                RewardsAuto.state.readMax = max;
+                RewardsAuto.state.readDay = RewardsAuto.state.dateNowNum;
+            }
             if (successCount === 0) {
                 this.readTimes++;
                 Utils.log("🟡", "本轮阅读未产生积分，稍后重试");
@@ -9094,6 +9114,7 @@ const __scBgKeepAlive = (function() {
                 /* 同上：完成时把服务端进度落到 state，避免摘要退回旧的 0 */
                 RewardsAuto.state.readProgress = verify.progress;
                 RewardsAuto.state.readMax = verify.max;
+                RewardsAuto.state.readDay = RewardsAuto.state.dateNowNum;
                 this.save();
                 Utils.log("🔵", `阅读任务完成！共 ${successCount} 篇`);
             } else {
@@ -10154,6 +10175,13 @@ const __scBgKeepAlive = (function() {
                     if (!Number.isFinite(readProg)) readProg = Number(RewardsAuto.state.readProgress) || 0;
                     let readMaxProg = Number(info.readMax) || Number(RewardsAuto.state.readMax) || 30;
                     if (readMaxProg <= 0) readMaxProg = 30;
+                    /* 面板回读 0 不代表没读：这个接口偶尔不返回阅读项，而 0 是有限数，
+                       上面那层 isFinite 兜不住，于是把今天已经读出来的 24 篇盖成 0。
+                       2026-12-04 的汇总就是这样报出「阅读 0/30、还差 1 项」的。
+                       本地记录的日期就是今天时，以两者较大值为准。 */
+                    const knownDay = Number(RewardsAuto.state.readDay) || 0;
+                    const knownProg = Number(RewardsAuto.state.readProgress) || 0;
+                    if (knownDay === today && knownProg > readProg) readProg = knownProg;
                     if (readDone && readProg < readMaxProg) {
                         const known = Number(RewardsAuto.state.readProgress) || 0;
                         readProg = Math.max(readProg, known, readMaxProg);
