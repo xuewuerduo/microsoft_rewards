@@ -15,6 +15,10 @@ cdp_update.py
 dump_sc_log.py
 fix_planurl.py
 
+# 本机 AI 配置（含密钥，绝不入库；内容与面板的 AI_CONFIG 一致）
+tools/ai-config.json
+.wrjf/
+
 # 扩展版本查询缓存 / 覆盖解包目录时的备份
 .sc-ext-latest.json
 *.bak-*

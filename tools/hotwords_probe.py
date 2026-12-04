@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""搜索词预演：抓热榜 → 直采 + AI → 打印每个账号会拿到的词表。
+"""搜索词预演：抓热榜 → 直采 + AI → 打印每个账号会拿到的**完整**词表。
 **不启动浏览器、不写入容器目录**，纯本地看效果。
 
-在仓库根目录执行：
-    python tools/hotwords_probe.py                              # 默认 2 个占位账号
-    python tools/hotwords_probe.py --accounts long,marvin       # 按真实账号名（只影响分发）
-    python tools/hotwords_probe.py --no-ai                      # 不看 AI，只看热榜直采
-    python tools/hotwords_probe.py --ratio 0.5                  # 临时改直采比例
-    python tools/hotwords_probe.py --ai-config '{"api_key":"sk-xxx"}'
-    python tools/hotwords_probe.py --save tmp/words.json        # 存一份 JSON 便于对比
+AI 配置的读法与 zy.py / 面板完全一致（同一个 AI_CONFIG），命令行只是多给了
+「从文件读」和「只给 key」两个入口，免得 Windows 下 JSON 引号被吃掉：
 
-环境变量与面板一致（AI_CONFIG / AI_WORDS_PER_ACCOUNT / HOTWORD_DIRECT_RATIO），
-面板里配过的那套直接就能跑；命令行参数优先级更高。
+    python tools/hotwords_probe.py                          # 自动找配置，生成完整词表
+    python tools/hotwords_probe.py --ai-key sk-xxx          # 只给 key，其余走默认
+    python tools/hotwords_probe.py --accounts long,marvin   # 按真实账号名分发
+    python tools/hotwords_probe.py --no-ai                  # 只看热榜直采
+    python tools/hotwords_probe.py --ratio 0.3              # 临时改直采比例
+    python tools/hotwords_probe.py --save tmp/words.json    # 存一份 JSON 便于对比
+
+配置查找顺序（找到即用，和 zy.py 解析的是同一个 AI_CONFIG）：
+    1. --ai-key / --ai-config '<json>'   命令行临时覆盖
+    2. --ai-config-file <path>           指定文件
+    3. tools/ai-config.json              本机常用位置（已在 .gitignore 里，不会进仓库）
+    4. ~/.wrjf/ai-config.json
+    5. 环境变量 AI_CONFIG                面板 / 容器用的那套
+
+文件内容与面板一致，最少只要一个 key：
+    {"api_key":"sk-xxx","base_url":"https://api.deepseek.com","model":"deepseek-chat",
+     "temperature":0.95,"timeout":60,"words_per_account":60,"direct_ratio":0.2}
 """
 import argparse
 import json
@@ -31,23 +41,31 @@ except Exception:
 # 热榜接口有频率限制（连续跑几次就 429），词池缓存到临时目录，调比例时不用重复抓
 CACHE = Path(tempfile.gettempdir()) / "wrjf-hotwords-pool.json"
 
+# 本机配置文件位置（与容器里的环境变量内容一致，只是换成文件好管理）
+CONF_FILES = [
+    Path(__file__).resolve().parent / "ai-config.json",
+    Path.home() / ".wrjf" / "ai-config.json",
+]
+
 
 def parse_args():
     ap = argparse.ArgumentParser(
-        description="搜索词预演（不启动浏览器）",
+        description="搜索词预演（不启动浏览器，生成完整词表）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="例：python tools/hotwords_probe.py --accounts long,marvin --ratio 0.3 --save tmp/words.json",
+        epilog="例：python tools/hotwords_probe.py --ai-key sk-xxx --accounts long,marvin",
     )
-    ap.add_argument("--accounts", default="probe1,probe2",
-                    help="账号名，逗号分隔（只影响分发差异，不需要真实存在）")
+    ap.add_argument("--accounts", default="",
+                    help="账号名，逗号分隔；默认取 BING_ACCOUNTS，没配则用占位账号")
     ap.add_argument("--per", type=int, default=0, help="每账号词数，默认取 AI_WORDS_PER_ACCOUNT（60）")
     ap.add_argument("--ratio", type=float, default=None,
-                    help="直采比例 0~0.7，默认取 HOTWORD_DIRECT_RATIO（0.3）")
+                    help="直采比例 0~0.7，默认取 HOTWORD_DIRECT_RATIO（0.2）")
     ap.add_argument("--no-ai", action="store_true", help="不调 AI，只看热榜直采/兜底")
-    ap.add_argument("--ai-config", default="", help="临时覆盖 AI_CONFIG，如 '{\"api_key\":\"sk-xxx\"}'")
+    ap.add_argument("--ai-key", default="", help="只给密钥，其余参数用默认（推荐，免转义）")
+    ap.add_argument("--ai-config", default="", help="整包覆盖 AI_CONFIG，如 '{\"api_key\":\"sk-xxx\"}'")
+    ap.add_argument("--ai-config-file", default="", help="从 JSON 文件读 AI 配置")
     ap.add_argument("--save", default="", help="把结果另存为 JSON")
-    ap.add_argument("--show", type=int, default=24, help="候选词/独立词最多显示几条（默认 24）")
-    ap.add_argument("--max-chains", type=int, default=30, help="每账号最多展示几组链（默认 30）")
+    ap.add_argument("--show", type=int, default=0, help="独立词最多显示几条（0=全部，默认全部）")
+    ap.add_argument("--max-chains", type=int, default=0, help="每账号最多展示几组链（0=全部）")
     ap.add_argument("--seed", type=int, default=-1, help="随机种子（复现同一次结果）")
     ap.add_argument("--cache", type=int, default=30,
                     help="复用多少分钟内抓过的词池（默认 30；0=每次都重抓）")
@@ -58,6 +76,70 @@ def parse_args():
 
 def line(ch="─", n=56):
     print(ch * n)
+
+
+def die(msg, code=3):
+    print(f"\n❌ {msg}")
+    sys.exit(code)
+
+
+def mask_key(k):
+    """密钥脱敏：只留头尾，够确认「配的是哪把」，又不至于贴到截图里泄露。"""
+    k = str(k or "").strip()
+    if not k:
+        return "（空）"
+    if len(k) <= 12:
+        return k[:3] + "***"
+    return f"{k[:6]}…{k[-4:]}"
+
+
+def resolve_conf(a):
+    """理清配置从哪来，统一落成 AI_CONFIG 环境变量 —— 后面 zy.py 用它自己那套解析，
+    所以这里不需要重复实现字段别名/默认值。返回 (来源说明, JSON 文本)。"""
+    if a.ai_config:
+        return "--ai-config 参数", a.ai_config
+
+    if a.ai_key:
+        # 只给 key 时，把已有的整包配置当底（文件/环境变量里的 base_url/model 等仍生效）
+        base = {}
+        for raw in (read_conf_file(CONF_FILES[0]), read_conf_file(CONF_FILES[1]),
+                    (os.getenv("AI_CONFIG") or "").strip()):
+            if raw:
+                try:
+                    base = json.loads(raw)
+                    if isinstance(base, dict):
+                        break
+                    base = {}
+                except Exception:
+                    base = {}
+        base["api_key"] = a.ai_key
+        return "--ai-key 参数", json.dumps(base, ensure_ascii=False)
+
+    if a.ai_config_file:
+        p = Path(a.ai_config_file).expanduser()
+        raw = read_conf_file(p)
+        if raw is None:
+            die(f"配置文件不存在或读不了：{p}")
+        return str(p), raw
+
+    for p in CONF_FILES:
+        raw = read_conf_file(p)
+        if raw:
+            return str(p), raw
+
+    raw = (os.getenv("AI_CONFIG") or "").strip()
+    if raw:
+        return "环境变量 AI_CONFIG", raw
+    return "", ""
+
+
+def read_conf_file(p):
+    try:
+        if p.exists():
+            return p.read_text(encoding="utf-8-sig").strip()
+    except Exception:
+        pass
+    return None
 
 
 def load_pool(minutes, refresh, zy):
@@ -82,12 +164,31 @@ def load_pool(minutes, refresh, zy):
     return pool, clean
 
 
+def account_names(a):
+    """账号名默认跟着面板的 BING_ACCOUNTS 走 —— 预演看到的就是真跑时的分发结果。"""
+    if a.accounts:
+        return [s.strip() for s in a.accounts.split(",") if s.strip()], "--accounts 参数"
+    raw = (os.getenv("BING_ACCOUNTS") or "").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+            names = [str(x.get("name") or "").strip() for x in data if isinstance(x, dict)]
+            names = [n for n in names if n]
+            if names:
+                return names, "BING_ACCOUNTS"
+        except Exception:
+            print("（BING_ACCOUNTS 不是合法 JSON，改用占位账号）")
+    return ["probe1", "probe2"], "占位"
+
+
 def main():
     a = parse_args()
 
+    src, raw = resolve_conf(a)
+
     # 环境变量必须在 import zy 之前落好（zy 在模块级读配置）
-    if a.ai_config:
-        os.environ["AI_CONFIG"] = a.ai_config
+    if raw:
+        os.environ["AI_CONFIG"] = raw
     if a.ratio is not None:
         os.environ["HOTWORD_DIRECT_RATIO"] = str(a.ratio)
 
@@ -100,7 +201,7 @@ def main():
     if a.seed >= 0:
         random.seed(a.seed)
 
-    names = [s.strip() for s in a.accounts.split(",") if s.strip()] or ["probe1"]
+    names, names_src = account_names(a)
     per = a.per or zy.AI_WORDS_PER_ACCOUNT
     n_direct = max(0, min(int(round(per * zy.HOTWORD_DIRECT_RATIO)), per - 10))
     use_ai = not a.no_ai
@@ -111,8 +212,27 @@ def main():
     line("═")
     print(f" 配置   每号 {per} 条 = AI {per - n_direct} + 直采 {n_direct}"
           f"（直采比例 {zy.HOTWORD_DIRECT_RATIO:.2f}）")
-    print(f" 模型   {zy.AI_MODEL if (use_ai and zy.AI_API_KEY) else '不调用 AI'}")
-    print(f" 账号   {', '.join(names)}（仅用于验证分发差异）")
+    if use_ai and zy.AI_API_KEY:
+        print(f" 模型   {zy.AI_MODEL} @ {zy.AI_BASE_URL}（temp {zy.AI_TEMPERATURE}）")
+        print(f" 密钥   {mask_key(zy.AI_API_KEY)} ← {src}")
+    else:
+        print(" 模型   不调用 AI")
+    print(f" 账号   {', '.join(names)}（{names_src}，仅用于验证分发差异）")
+
+    # 没读到 key 就别静默跑兜底 —— 那样打出来的不是完整词表，容易被误当成「AI 就这水平」
+    if use_ai and not zy.AI_API_KEY:
+        print()
+        line("!")
+        print(" 没读到 AI 配置：现在只能出热搜兜底词，不是完整词表。")
+        print(" 任选一种配好再跑（zy.py / 面板用的是同一个 AI_CONFIG）：")
+        print('   1) 只给 key：  python tools/hotwords_probe.py --ai-key sk-xxx')
+        print(f'   2) 建文件：    {CONF_FILES[0]}')
+        print('      {"api_key":"sk-xxx","base_url":"https://api.deepseek.com",'
+              '"model":"deepseek-chat"}')
+        print('   3) 环境变量：  AI_CONFIG=\'{"api_key":"sk-xxx"}\'')
+        print(" 只想看热榜直采请显式加 --no-ai。")
+        line("!")
+        return 3
 
     t0 = time.time()
     pool, clean = load_pool(a.cache, a.refresh, zy)
@@ -120,7 +240,7 @@ def main():
     print(f"\n🔥 热榜   {len(pool)} 条可用；其中实体词平台 {len(clean)} 条")
     print(f"📌 直采   {len(cand)} 条通过筛选（2~{zy.HOTWORD_DIRECT_MAXLEN} 字 / 无媒体腔 / 同话题只留一条）")
     if cand:
-        print("        ", " · ".join(cand[:a.show]) + (" …" if len(cand) > a.show else ""))
+        print("        ", " · ".join(cand[:24]) + (" …" if len(cand) > 24 else ""))
     if n_direct and len(cand) < n_direct:
         print(f"         ⚠️ 候选比配额少（{len(cand)} < {n_direct}），差额会用热搜词补")
 
@@ -147,26 +267,36 @@ def main():
             print("   检查网络能否访问 uapis.cn；容器外若挂了代理，先确认代理是通的。")
         return 2
 
-    direct_set = set(meta["direct_words"])
+    # 完整性校验：每号是不是真的拿到了 per 条、同号内有没有重复
+    bad = []
+    for n in names:
+        ws = mapping[n]["words"]
+        dup = len(ws) - len(set(ws))
+        if len(ws) < per or dup:
+            bad.append(f"{n} {len(ws)}/{per} 条" + (f"，重复 {dup} 条" if dup else ""))
+    if bad:
+        print(f"\n⚠️  词表不完整：{'；'.join(bad)}（脚本会用自带词池补，不影响签到）")
+    else:
+        print(f"\n✅ 完整：{len(names)} 个账号 × {per} 条 = {len(names) * per} 条，无重复")
+
     for n in names:
         item = mapping[n]
         words = list(item["words"])
         chains = [c for c in item["chains"] if len(c) >= 2]
         chained = {w for c in chains for w in c}
         solo = [w for w in words if w not in chained]
-        nd = [w for w in solo if w in direct_set]
         print()
         line()
-        print(f" {n}   {len(words)} 条（链词 {len(chained)} + 独立 {len(solo)}"
-              f"，其中直采 {len(nd)}）" if meta["ai_words"]
+        print(f" {n}   {len(words)} 条（链词 {len(chained)} + 独立 {len(solo)}）" if meta["ai_words"]
               else f" {n}   {len(words)} 条（兜底模式：全部来自热搜，无话题链）")
         line()
-        for i, c in enumerate(chains[:a.max_chains], 1):
+        shown_chains = chains if a.max_chains <= 0 else chains[:a.max_chains]
+        for i, c in enumerate(shown_chains, 1):
             print(f" 🧵 {i:>2}. " + " → ".join(c))
-        if len(chains) > a.max_chains:
-            print(f"     …还有 {len(chains) - a.max_chains} 组链未显示")
+        if len(chains) > len(shown_chains):
+            print(f"     …还有 {len(chains) - len(shown_chains)} 组链未显示（--max-chains 0 看全部）")
         if solo:
-            shown = solo[:a.show]
+            shown = solo if a.show <= 0 else solo[:a.show]
             print(" 🎲 独立：" + " · ".join(shown) + (" …" if len(solo) > len(shown) else ""))
         if not chains and not solo:
             print(" （空：这个账号没分到词）")
@@ -179,7 +309,7 @@ def main():
             "at": int(time.time() * 1000),
             "config": {"per": per, "ratio": zy.HOTWORD_DIRECT_RATIO,
                        "model": zy.AI_MODEL if use_ai and zy.AI_API_KEY else "",
-                       "accounts": names},
+                       "conf_from": src, "accounts": names},
             "meta": meta,
             "pool_sample": pool[:80],
             "direct_candidates": cand,

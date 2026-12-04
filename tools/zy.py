@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.4"
+__version__ = "1.2.5"
 
 import os
 import re
@@ -861,6 +861,10 @@ def _distribute_chains(chains, n_accounts, per):
                     break
                 if any(w in used for w in ch):      # 补位时别把同一个词带进来
                     continue
+                # 整组放不下就跳过，别硬塞：多出来的 1~2 条会让后面的「每号正好 per 条」
+                # 收口变成先补再裁，白折腾。第一组例外（否则链数不够时会空手）。
+                if picked and n + len(ch) > target:
+                    continue
                 picked.append(list(ch))
                 words.extend(ch)
                 used.update(ch)
@@ -878,9 +882,10 @@ def _distribute(words, n_accounts, per):
         return [[] for _ in range(n_accounts)]
     out, seen_sets = [], []
     k = min(per, len(words))
-    if len(words) <= per + 5:
+    if len(words) <= per + 5 and n_accounts > 1:
         # 池子刚好够抽满：每号少拿一成，否则每个账号的 random.sample 都会把整池拿走，
         # 两个号的词表一模一样（多账号最容易被看出问题的形态）。
+        # 单账号不降：只有一号词表，不存在「两个号撞车」，少拿纯属白丢条数。
         k = max(8, int(len(words) * 0.9))
     for _ in range(n_accounts):
         pick = random.sample(words, k)
@@ -975,6 +980,7 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     meta["direct"] = n_direct
 
     chains, words, source = [], [], ""
+    per_acc_direct = {}          # 每号真正补进去的直采词，收口后据此重算「实际直采」
     if not use_ai:
         meta["error"] = "已关闭 AI（--no-ai）"
     elif not AI_API_KEY:
@@ -1002,7 +1008,13 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     # 否则 AI 一挂，兜底词池里就全是「XX官方回应XX」这种媒体腔，比 AI 词还假。
     if len(words) < n_ai and pool:
         have = set(words)
-        need = max(0, n_ai - len(words))
+        # AI 一条都没出来（挂了/没 key）→ 直接补满 per：这时是纯热榜兜底，
+        # 没有「直采配额」能叠加，补到 n_ai 只会让词表平白少 12 条。
+        # 再多留 15% 余量：多账号按 per 各抽一遍，池子刚好 60 条时两组会抽到同一批。
+        target = per if not words else n_ai
+        if not words:
+            target = int(per * 1.15)
+        need = max(0, target - len(words))
         tier1 = [w for w in clean_pool if w not in have and _direct_ok(w)]
         taken = have | set(tier1)
         tier2 = [w for w in pool if w not in taken and _direct_ok(w)]
@@ -1030,8 +1042,10 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     if real and n_ai > 0:
         picked = _distribute_chains(chains, len(names), n_ai)
     else:
+        # 兜底模式没有 AI 词，也就没有「AI 配额 + 直采配额」的拆分，整表按 per 分。
+        dist_per = n_ai if meta["ai_words"] else per
         picked = [{"chains": [], "words": ws}
-                  for ws in _distribute(words, len(names), n_ai)]
+                  for ws in _distribute(words, len(names), dist_per)]
 
     mapping = {n: {"chains": picked[i]["chains"], "words": list(picked[i]["words"])}
                for i, n in enumerate(names)}
@@ -1044,15 +1058,52 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
         meta["direct_cand"] = len(cand)
         if cand:
             counts, used_direct = [], set()
-            for i, ws in enumerate(_distribute(cand, len(names), n_direct)):
+            # 每号多抽一些备着：热榜短词常和 AI 词重名（「空气炸锅」两边都有），
+            # 按配额直接抽 12 条会被去重打到 8 条，所以抽 2 倍再逐条挑到满。
+            quota = min(len(cand), max(n_direct, n_direct * 2))
+            for i, ws in enumerate(_distribute(cand, len(names), quota)):
                 n = names[i]
                 have = set(mapping[n]["words"])
-                add = [w for w in ws if w not in have][:n_direct]
+                add = []
+                for w in ws:
+                    if w in have:
+                        continue
+                    add.append(w)
+                    if len(add) >= n_direct:
+                        break
                 mapping[n]["words"].extend(add)
+                per_acc_direct[n] = add
                 counts.append(len(add))
                 used_direct.update(add)
             meta["direct_used"] = min(counts) if counts else 0
             meta["direct_words"] = sorted(used_direct)
+
+    # 收口：每号必须正好 per 条。
+    # 链是整组拿的（放不下就跳过），直采又要剔掉和链重复的词，两边都会留 1~6 条缺口；
+    # 脚本按词表条数派搜索任务，少几条就真的少搜几次，所以这里统一补齐、裁齐。
+    if meta["ai_words"] > 0 and per > 0:
+        fill = [w for w in clean_pool if _direct_ok(w)]
+        taken = set(fill)
+        fill += [w for w in pool if w not in taken and _soft_ok(w)]
+        taken = set(fill)
+        fill += [w for w in pool if w not in taken]
+        for n in names:
+            item = mapping[n]
+            chained = [w for c in item["chains"] if len(c) >= 2 for w in c]
+            chained_set = set(chained)
+            solo = [w for w in item["words"] if w not in chained_set]
+            short = per - len(chained) - len(solo)
+            if short > 0:
+                have = set(item["words"])
+                bag = fill[:]
+                random.shuffle(bag)      # 各号补的词不一样，避免两个号尾部一模一样
+                solo.extend([w for w in bag if w not in have][:short])
+            item["words"] = (chained + solo)[:per]
+        # 裁过之后重新数直采（只数真正补进去、且裁完还在的），日志才不会自相矛盾：
+        # 「实际直采 12 条/号」和明细里的「其中直采 8」说的是两件事——后者只数独立词。
+        meta["direct_used"] = min(
+            (len([w for w in per_acc_direct.get(n, []) if w in set(mapping[n]["words"])])
+             for n in names), default=0)
 
     meta["source"] = source or "hotboard"
     return mapping, meta

@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.2.3** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.4 | `__version__` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.5 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -50,7 +50,7 @@
 | `tools/sc_deploy.py` | 脚本猫部署/更新工具（`installByCode` 覆盖安装、Cookie 授权） |
 | `tools/sc_sync.py` | 发布到脚本猫商店 #6006 |
 | `tools/version_sync.py` | 把 README 的版本表同步成脚本 `@version`（提交前自动跑） |
-| `tools/hotwords_probe.py` | **只验证搜索词**：抓词 + 打印每号词表，不启动浏览器、不写容器目录 |
+| `tools/hotwords_probe.py` | **只验证搜索词**：读同一份 `AI_CONFIG`，打印每号完整词表，不启动浏览器、不写容器目录 |
 | `tools/CHANGELOG.md` | 每个版本的改动说明（改了什么/为什么/怎么验证） |
 | `build/` | 朱雀镜像构建物（Dockerfile、浏览器启动脚本、扩展包） |
 | `docs/` | 调度与节拍说明 |
@@ -142,8 +142,18 @@
 - 走热搜兜底时没有链结构，行为与旧版一致。
 
 **先看词再生效**：`python tools/hotwords_probe.py` 只抓词、打印每个账号会拿到什么，
-不启动浏览器、不写容器目录。`--no-ai` 看纯热榜效果，`--ratio 0.3` 试别的比例，
-`--save tmp/x.json` 存下来对比。
+不启动浏览器、不写容器目录。它读的就是面板那套 `AI_CONFIG`，本机跑时按以下顺序找：
+
+1. `--ai-key sk-xxx` —— 最省事，只给密钥，其余用默认（免去 Windows 下 JSON 引号转义）
+2. `--ai-config '<json>'` 或 `--ai-config-file <路径>` —— 临时整包覆盖
+3. `tools/ai-config.json` —— 本机常用位置，已进 `.gitignore`，不会上传
+4. 环境变量 `AI_CONFIG` —— 面板 / 容器用的同一套
+
+配置齐全时输出的是**完整词表**：每号正好 `words_per_account` 条（含话题链），末尾会打
+`✅ 完整：2 个账号 × 60 条 = 120 条，无重复`。如果没读到密钥，它会直接告诉你三种配法并退出，
+**不会静默降级成热搜兜底**——那样打出来的不是完整词表，容易被误当成「AI 就这水平」。
+
+`--no-ai` 看纯热榜效果，`--ratio 0.3` 试别的比例，`--save tmp/x.json` 存下来对比。
 
 **最省事的配法：只配一个 `AI_CONFIG`**，把下面这些全塞进一段 JSON。单项变量仍然有效，
 但两处都配且值不同时**以 `AI_CONFIG` 为准**（日志会打一行冲突提示）。
