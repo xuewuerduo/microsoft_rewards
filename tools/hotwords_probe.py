@@ -12,6 +12,8 @@ AI 配置的读法与 zy.py / 面板完全一致（同一个 AI_CONFIG），命�
 
     python tools/hotwords_probe.py                          # 自动找配置，生成完整词表
     python tools/hotwords_probe.py --ai-key sk-xxx          # 只给 key，其余走默认
+    python tools/hotwords_probe.py --compare                # 比 chat 与 flash（默认就这两个）
+    python tools/hotwords_probe.py --model deepseek-flash   # 只换这一轮模型
     python tools/hotwords_probe.py --accounts long,marvin   # 按真实账号名分发
     python tools/hotwords_probe.py --no-ai                  # 只看热榜直采
     python tools/hotwords_probe.py --ratio 0.3              # 临时改直采比例
@@ -32,6 +34,7 @@ import argparse
 import json
 import os
 import random
+import re
 import socket
 import sys
 import tempfile
@@ -46,7 +49,11 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.7"
+PROBE_VERSION = "1.0.12"
+
+# 默认对比这两个：--compare 不带值就用它。
+# chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
+COMPARE_DEFAULT = "deepseek-chat,deepseek-flash"
 
 # 热榜接口有频率限制（连续跑几次就 429），词池缓存到临时目录，调比例时不用重复抓
 CACHE = Path(tempfile.gettempdir()) / "wrjf-hotwords-pool.json"
@@ -71,6 +78,9 @@ def parse_args():
                     help="直采比例 0~0.7，默认取 HOTWORD_DIRECT_RATIO（0.2）")
     ap.add_argument("--no-ai", action="store_true", help="不调 AI，只看热榜直采/兜底")
     ap.add_argument("--ai-key", default="", help="只给密钥，其余参数用默认（推荐，免转义）")
+    ap.add_argument("--model", default="", help="临时换模型（不改面板配置），如 deepseek-flash")
+    ap.add_argument("--compare", nargs="?", const=COMPARE_DEFAULT, default="", metavar="M1,M2",
+                    help=f"对比模型；不带值时就是 {COMPARE_DEFAULT}（同一批热榜、同一随机种子各跑一遍）")
     ap.add_argument("--ai-config", default="", help="整包覆盖 AI_CONFIG，如 '{\"api_key\":\"sk-xxx\"}'")
     ap.add_argument("--ai-config-file", default="", help="从 JSON 文件读 AI 配置")
     ap.add_argument("--save", default="", help="把结果另存为 JSON")
@@ -297,6 +307,159 @@ def account_names(a):
     return ["probe1", "probe2"], "占位"
 
 
+def _disp_w(s):
+    """显示宽度：中文/全角算 2 格，用来对齐带汉字的表头（不然列会歪）。"""
+    return sum(2 if ord(c) > 127 else 1 for c in str(s))
+
+
+def _pad(s, w, right=False):
+    gap = " " * max(0, w - _disp_w(s))
+    return gap + str(s) if right else str(s) + gap
+
+
+def _word_stats(words):
+    """词表体检：字数分布是判断「像不像人搜」最直接的坐标——prompt 规则 2 给的
+    目标是 40% 短 / 45% 中 / 15% 长，这里就按同一把尺子量。"""
+    n = len(words)
+    if not n:
+        return {"n": 0, "short": 0, "mid": 0, "long": 0, "eng": 0, "dup": 0, "avg": 0.0}
+    return {
+        "n": n,
+        "short": sum(1 for w in words if len(w) <= 6),
+        "mid": sum(1 for w in words if 7 <= len(w) <= 12),
+        "long": sum(1 for w in words if len(w) >= 13),
+        "eng": sum(1 for w in words if re.search(r"[A-Za-z0-9]", w)),
+        "dup": n - len(set(words)),
+        "avg": sum(len(w) for w in words) / n,
+    }
+
+
+def compare_models(a, zy, pool, clean, cand, names, per, n_direct, seed):
+    """同一批热榜、同一个随机种子，把几个模型各跑一遍，词表并排摆出来。
+
+    直采那部分是确定性筛选，对每个模型完全一样；差异只在 AI 生成的那几十条。
+    所以这里固定直采的选择（同一个 seed），谁好谁坏只由 AI 决定，别被随机数带偏。
+    """
+    models = [s.strip() for s in a.compare.split(",") if s.strip()]
+    if len(models) < 2:
+        die(f"--compare 至少要两个模型，逗号分隔；不带值默认就是 {COMPARE_DEFAULT}")
+    acc = names[0]
+
+    # 推理模型一次思考可能三四十秒，撞上限还要按 8192 再来一次：
+    # 沿用 60s 的 AI_TIMEOUT 会半路超时，白等。只在这一轮放宽，不改面板配置。
+    old_timeout = getattr(zy, "AI_TIMEOUT", 60)
+    zy.AI_TIMEOUT = max(old_timeout, 180)
+
+    print()
+    line("═")
+    print(f" 🧪 模型对比 · {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f" 同一批热榜 {len(pool)} 条 · 同一随机种子 {seed} · 只看第一个账号 {acc} 的 {per} 条")
+    print(f" 直采 {n_direct} 条对每个模型完全相同，差异全在 AI 那 {per - n_direct} 条")
+    print(f" 单次最多等 {zy.AI_TIMEOUT}s（推理模型会慢，别以为是卡死）")
+    line("═")
+
+    try:
+        return _compare_run(a, zy, pool, clean, models, acc, per, seed)
+    finally:
+        zy.AI_TIMEOUT = old_timeout      # 恢复，别把 180s 带到下一轮
+
+
+def _compare_run(a, zy, pool, clean, models, acc, per, seed):
+
+    rows = []
+    for m in models:
+        zy.AI_MODEL = m
+        random.seed(seed)          # 每个模型都从同一个随机状态起步
+        t0 = time.time()
+        mapping, meta = zy._build_word_mapping([acc], per, pool=pool,
+                                               clean_pool=clean, use_ai=True)
+        dt = time.time() - t0
+        words = list(mapping[acc]["words"])
+        chains = [c for c in mapping[acc]["chains"] if len(c) >= 2]
+        rows.append({"model": m, "meta": meta, "usage": meta.get("usage") or {},
+                     "secs": dt, "words": words, "chains": chains,
+                     "st": _word_stats(words)})
+
+    # 逐模型打印：先给结论行（条数/链/token/耗时），再给词表本身
+    for r in rows:
+        st, u, meta = r["st"], r["usage"], r["meta"]
+        print()
+        line()
+        print(f" {r['model']}   {st['n']}/{per} 条 · {len(r['chains'])} 组链 · "
+              f"{r['secs']:.1f}s · 入 {u.get('prompt_tokens', '?')} "
+              f"出 {u.get('completion_tokens', '?')} token")
+        line()
+        if meta.get("error"):
+            print(f" ⚠️  {meta['error']}")
+            d = meta.get("ai_diag") or {}
+            if d.get("think_len") and not d.get("content_len"):
+                print(f"     ↩ {d['think_len']} 字全在思考里（{d.get('think_head', '')[:80]}…）")
+        chained = {w for c in r["chains"] for w in c}
+        solo = [w for w in r["words"] if w not in chained]
+        for i, c in enumerate(r["chains"], 1):
+            print(f" 🧵 {i:>2}. " + " → ".join(c))
+        if solo:
+            print(" 🎲 独立：" + " · ".join(solo))
+
+    # 汇总：字数分布对齐 prompt 规则 2 的目标（40/45/15），偏差越小越像人搜
+    def pct(v, n):
+        return (v * 100 // n) if n else 0
+
+    print()
+    line("═")
+    print(" " + "".join(_pad(h, w, h != "模型") for h, w in
+                       [("模型", 20), ("条数", 6), ("AI产出", 8), ("链", 6), ("耗时", 8),
+                        ("2-6字", 8), ("7-12字", 8), ("13+", 6), ("含英文", 8), ("重复", 6)]))
+    line()
+    best, best_dev = "", 1e9
+    for r in rows:
+        st, meta = r["st"], r["meta"]
+        n = st["n"] or 1
+        dev = (abs(pct(st["short"], n) - 40) + abs(pct(st["mid"], n) - 45)
+               + abs(pct(st["long"], n) - 15))
+        # 只有真正让 AI 出了词的才参与「最接近目标」评比：
+        # AI 0 条时剩的全是热搜兜底词，分布再好看也不是模型写的
+        if not meta.get("error") and meta.get("ai_words") and dev < best_dev:
+            best, best_dev = r["model"], dev
+        flag = "" if not meta.get("error") else " ⚠"
+        print(" " + _pad(r["model"] + flag, 20) + _pad(st["n"], 6, True)
+              + _pad(meta.get("ai_words", 0), 8, True) + _pad(len(r["chains"]), 6, True)
+              + _pad(f"{r['secs']:.1f}s", 8, True) + _pad(f"{pct(st['short'], n)}%", 8, True)
+              + _pad(f"{pct(st['mid'], n)}%", 8, True) + _pad(f"{pct(st['long'], n)}%", 6, True)
+              + _pad(st["eng"], 8, True) + _pad(st["dup"], 6, True))
+    line()
+    print(" 目标分布（prompt 规则 2）：2-6 字 40% · 7-12 字 45% · 13-18 字 15%")
+    if best:
+        print(f" 分布最接近目标的：{best}（偏差 {best_dev} 个百分点）")
+    if len(rows) == 2:
+        a1, b1 = set(rows[0]["words"]), set(rows[1]["words"])
+        print(f" 两个模型重合 {len(a1 & b1)}/{per} 条"
+              + ("（几乎一样，换模型没意义）" if len(a1 & b1) > per * 0.8 else ""))
+    print(" 注：「AI产出」是模型一次写出来的原始条数（会再按每号 per 条裁剪）；"
+          "为 0 就是没写出来，剩下的全是热搜兜底词。有 ⚠️ 的行不参与上面的分布评比。")
+
+    if a.save:
+        out = Path(a.save)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({
+            "date": time.strftime("%Y-%m-%d"),
+            "per": per, "ratio": zy.HOTWORD_DIRECT_RATIO, "seed": seed,
+            "pool": len(pool), "direct_candidates": cand,
+            "models": [{"model": r["model"], "words": r["words"], "chains": r["chains"],
+                        "secs": round(r["secs"], 1), "stats": r["st"],
+                        "error": r["meta"].get("error", ""),
+                        "usage": r["usage"], "diag": r["meta"].get("ai_diag") or {}}
+                       for r in rows],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"\n💾 已保存：{out}")
+
+    print()
+    line("═")
+    print(" 只做验证：没动浏览器、没写 /app/data/hotwords，也没改面板配置。")
+    line("═")
+    return 0
+
+
 def main():
     a = parse_args()
 
@@ -346,8 +509,21 @@ def main():
 
     names, names_src = account_names(a)
     per = a.per or zy.AI_WORDS_PER_ACCOUNT
+    # 老版面板脚本没有这个常量（默认 2 字），带上默认值免得 AttributeError
+    minlen = getattr(zy, "HOTWORD_DIRECT_MINLEN", 2)
     n_direct = max(0, min(int(round(per * zy.HOTWORD_DIRECT_RATIO)), per - 10))
     use_ai = not a.no_ai
+
+    # 临时换模型：只动这一轮的 zy.AI_MODEL，面板 / 环境变量一个字不改
+    if a.model and not a.compare:
+        zy.AI_MODEL = a.model
+
+    # 参数问题在抓热榜之前就拦掉：抓一轮要打十几个接口，白等还可能撞 429
+    if a.compare:
+        if a.no_ai:
+            die("--compare 要调 AI，不能同时加 --no-ai")
+        if len([s for s in a.compare.split(",") if s.strip()]) < 2:
+            die(f"--compare 至少要两个模型，逗号分隔；不带值默认就是 {COMPARE_DEFAULT}")
 
     print()
     line("═")
@@ -356,8 +532,26 @@ def main():
     print(f" 配置   每号 {per} 条 = AI {per - n_direct} + 直采 {n_direct}"
           f"（直采比例 {zy.HOTWORD_DIRECT_RATIO:.2f}）")
     print(f" 引擎   {engine} v{getattr(zy, '__version__', '?')} · 预演 v{PROBE_VERSION}")
+    # 最常见的踩坑：预演已经换成新版，面板里那份引擎还是旧的，于是这轮所有新开关
+    # 都没生效（flash 的关思考、feed_n、直采 5~10 字），跑出来的结论也就不作数。
+    # 与其让人对着「思考 -」猜，不如直接把差异摆出来。
+    _miss = []
+    if not hasattr(zy, "AI_THINKING"):
+        _miss.append("关思考(AI_THINKING)")
+    if not hasattr(zy, "AI_FEED_N"):
+        _miss.append("喂给AI的条数(AI_FEED_N)")
+    if getattr(zy, "HOTWORD_DIRECT_MINLEN", 2) < 5:
+        _miss.append("直采 5~10 字")
+    if _miss:
+        print(f" ⚠️ 引擎偏旧  缺 {'、'.join(_miss)} —— 这几项这轮不生效")
+        print(f"             面板里的 {engine} 要重传 tools/zy.py 才会更新")
     if use_ai and zy.AI_API_KEY:
-        print(f" 模型   {zy.AI_MODEL} @ {zy.AI_BASE_URL}（temp {zy.AI_TEMPERATURE}）")
+        think = getattr(zy, "AI_THINKING", "-")
+        if a.compare:
+            print(f" 模型   对比 {a.compare} @ {zy.AI_BASE_URL}（思考 {think}）")
+        else:
+            print(f" 模型   {zy.AI_MODEL} @ {zy.AI_BASE_URL}"
+                  f"（temp {zy.AI_TEMPERATURE}，思考 {think}）")
         print(f" 密钥   {mask_key(zy.AI_API_KEY)} ← {src}")
     else:
         print(" 模型   不调用 AI")
@@ -382,13 +576,28 @@ def main():
     pool, clean = load_pool(a.cache, a.refresh, zy)
     cand = zy._pick_direct(clean, pool, 800) if pool else []
     print(f"\n🔥 热榜   {len(pool)} 条可用；其中实体词平台 {len(clean)} 条")
+    if use_ai:
+        if hasattr(zy, "AI_FEED_N"):
+            n_feed = zy.AI_FEED_N
+            print(f"🤖 素材   喂给 AI 前 {min(n_feed, len(pool))}/{len(pool)} 条"
+                  f"（AI_FEED_N={n_feed}，调到 {len(pool)} 就是全塞给它）")
+        else:
+            # 旧引擎把 90 写死了，说「AI_FEED_N=90」会让人以为能调——其实调了也没用
+            print(f"🤖 素材   喂给 AI 前 {min(90, len(pool))}/{len(pool)} 条"
+                  f"（旧引擎写死 90，重传 zy.py 后才能用 AI_FEED_N 调）")
     if not pool:
         diagnose(zy)
-    print(f"📌 直采   {len(cand)} 条通过筛选（2~{zy.HOTWORD_DIRECT_MAXLEN} 字 / 无媒体腔 / 同话题只留一条）")
+    print(f"📌 直采   {len(cand)} 条通过筛选（{minlen}~{zy.HOTWORD_DIRECT_MAXLEN} 字 / 无媒体腔 / 同话题只留一条）")
     if cand:
         print("        ", " · ".join(cand[:24]) + (" …" if len(cand) > 24 else ""))
     if n_direct and len(cand) < n_direct:
         print(f"         ⚠️ 候选比配额少（{len(cand)} < {n_direct}），差额会用热搜词补")
+
+    if a.compare:
+        if a.no_ai:
+            die("--compare 要调 AI，不能同时加 --no-ai")
+        seed = a.seed if a.seed >= 0 else 20241204
+        return compare_models(a, zy, pool, clean, cand, names, per, n_direct, seed)
 
     mapping, meta = zy._build_word_mapping(names, per, pool=pool, clean_pool=clean, use_ai=use_ai)
 
@@ -408,11 +617,13 @@ def main():
                 print(f"   正文    {d['head'][:160].replace(chr(10), ' / ')}")
             if d.get("think_len") and not d.get("content_len"):
                 print(f"   思考    {d.get('think_head', '')[:120].replace(chr(10), ' / ')}")
-                print(f"   ↳ 正文一个字都没有：{d['think_len']} 字全花在思考过程上"
-                      f"（典型的推理模型），已放大到 {d.get('max_tokens')} token 重试仍不够")
-                print("   ↳ 最快解法：AI_CONFIG 里把 model 换成 deepseek-chat"
-                      "（不思考、直接输出，48 条词十几秒就好）")
-                print("   ↳ 暂时不想换：把 max_tokens 调到 8192，或把 words_per_account 减到 30")
+                print(f"   ↳ 正文一个字都没有：{d['think_len']} 字全花在思考过程上（典型的推理模型）")
+                if d.get("retried"):
+                    print(f"   ↳ 已带 thinking=disabled、用 {d.get('max_tokens')} token 重试过一次"
+                          "还是这样：这家服务商不让关思考，预算也不够写词表")
+                print("   ↳ 换回不思考的模型最快：加 --model deepseek-chat 就能试，不用改面板")
+                print("   ↳ 还想用这个模型：把 words_per_account 降到 30 再跑（输出少一半，"
+                      "思考完还有点余量写出正文）")
             elif d.get("finish") == "length":
                 print(f"   ↳ 正文写到一半撞到 max_tokens={d.get('max_tokens')} 上限："
                       "把 AI_CONFIG 的 max_tokens 调大，或把 words_per_account 调小")
@@ -467,6 +678,10 @@ def main():
             print(" 🎲 独立：" + " · ".join(shown) + (" …" if len(solo) > len(shown) else ""))
         if not chains and not solo:
             print(" （空：这个账号没分到词）")
+
+    if use_ai and zy.AI_API_KEY:
+        print(f"\n💡 想换模型比一比：加个 --compare（不带值就是 {COMPARE_DEFAULT}），"
+              "同一批热榜、同一随机种子，两张词表并排看。")
 
     if a.save:
         out = Path(a.save)

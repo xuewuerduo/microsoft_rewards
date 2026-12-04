@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.10"
+__version__ = "1.2.14"
 
 import os
 import re
@@ -693,6 +693,15 @@ AI_WORDS_PER_ACCOUNT = _ai_get(_AI_CONF, "words_per_account", "AI_WORDS_PER_ACCO
 AI_MAX_TOKENS = _ai_get(_AI_CONF, "max_tokens", "AI_MAX_TOKENS", "4000", int, lo=200)
 # 撞到 length 截断后放大预算重试一次；8192 是 DeepSeek 单次输出的上限
 AI_RETRY_TOKENS = _ai_get(_AI_CONF, "retry_tokens", "AI_RETRY_TOKENS", "8192", int, lo=500)
+# 要不要关掉「思考」。auto = 模型名像推理模型（flash / reasoner / r1 …）时先试着关；
+# off = 一律带关闭参数；on = 从不带。关不掉也不丢词——见 _ai_hotwords 的预算阶梯。
+AI_THINKING = str(_ai_get(_AI_CONF, "thinking", "AI_THINKING", "auto")).strip().lower()
+if AI_THINKING not in ("auto", "off", "on"):
+    AI_THINKING = "auto"
+# 喂给 AI 的素材条数。默认 90：够覆盖当天热点，prompt 又不至于太长
+# （长尾垃圾多了会把模型带偏，实测 90 条比全量更稳）。想「不筛选全塞」就调到 180/320，
+# 池子本身就是全平台原始标题，只剔过下载站用语、长数字型号和超 32 字的长句。
+AI_FEED_N = _ai_get(_AI_CONF, "feed_n", "AI_FEED_N", "90", int, lo=20, hi=320)
 # 直采比例：每账号 per 条里，有多少条直接取「筛过的短实体热榜词」。
 # 实测：44 个榜单筛下来每天只剩 10~15 条能用的（书影音名为主），所以默认 0.2；
 #              调高到 0.3 只会让词池更偏影视书，并不会更「像人」。
@@ -717,9 +726,13 @@ HOTWORD_MEDIA = re.compile(
     r"|定档|开播|收官|杀青|破纪录|登顶|霸榜|刷屏|反转|塌房|翻车|互撕"
     r"|恋情|婚变|离婚|首发|亮相|揭晓|盘点|速看|提醒|注意)"
 )
-# 直采词的长度上限：实测超过 6 字基本都是标题句（「浙江作业熔断机制」「南天门计划来了」），
-# 能直接当搜索词的是 2~6 字的片名/书名/品类词。
-HOTWORD_DIRECT_MAXLEN = int(os.getenv("HOTWORD_DIRECT_MAXLEN", "6") or 6)
+# 直采词的长度区间：5~10 字。
+# 2~4 字的短词（懦夫 / 八仙 / 故土 / 黑球 / 空枪）多半是片名、剧名和常用词撞车，
+# 单看就像机器硬塞进词表的；5 字往上才更像一个真的搜索意图
+# （「苹果电脑便签」「杭州四季青冬装」「作业熔断机制」）。
+# 上限放到 10 是因为 5~6 字档里可用的实体词一天只有几条，越窄越要靠热搜兜底。
+HOTWORD_DIRECT_MINLEN = int(os.getenv("HOTWORD_DIRECT_MINLEN", "5") or 5)
+HOTWORD_DIRECT_MAXLEN = int(os.getenv("HOTWORD_DIRECT_MAXLEN", "10") or 10)
 # 直采额外的负面特征。热榜里大量是「帖子体」和「赛事/游戏公告」，这些当搜索词一眼假：
 #   「临时超短趋势楼交流贴」「xg对战dk开始了」「47版本活动跃迁其二」「谁才是GOAT」
 HOTWORD_DIRECT_BAD = re.compile(
@@ -727,6 +740,33 @@ HOTWORD_DIRECT_BAD = re.compile(
     r"|楼|贴|交流|分享|记录|求助|讨论|吐槽|请问|回复|置顶|更新中"
     r"|对战|开打|争夺|决赛|联赛|赛季|版本|公告|祈愿|活动|上线|开服|攻略|阵容|副本"
     r"|谁才是|我可能|我的|我在|来袭|必看|盘点|推荐|爆款)"
+)
+# 「事件体」：5~10 字这一档，热榜里大都是事件标题而不是实体词——
+#   白鹿鞋穿反了 / 白小纯青稚已和好 / 那威家属发布讣告 / 九阳股份否认收购腾讯阿里。
+# 这些当搜索词一眼假，还会把讣告、离世这类负面事件带进词表（prompt 规则 6 明令剔除）。
+# 挡掉之后剩下的是片名、品类、话题短语（罗小黑战记 / 个人博客搭建过程 / 浙江作业熔断机制）。
+# 觉得筛太狠可以用 HOTWORD_DIRECT_EVENT=0 关掉。
+HOTWORD_DIRECT_EVENT_ON = os.getenv("HOTWORD_DIRECT_EVENT", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+HOTWORD_DIRECT_EVENT = re.compile(
+    r"(了|已|又|再|将|被|遭|否认|回应|发布|讣告|去世|离世|身亡|致歉|发声|现身"
+    r"|同框|风波|争议|火了|刷屏|爆火|热议|留言|哪些|叫停|批准|收购)"
+)
+# 负面/灾难/犯罪类：任何档位都不许进词表。
+# 热榜里这类标题占比很高，AI 一旦没出词、走热搜兜底，词表就会变成
+# 「那威家属发布讣告」「男子假扮女童隔空猥亵获刑15年半」「男子打工感染病菌去世」——
+# 既不像是人主动搜的，也不该出现在一个签到脚本的搜索行为里。
+# 宁可当天词表少几条，也不塞这些（签到只认是否搜到结果，少几条不影响）。
+HOTWORD_NEGATIVE = re.compile(
+    r"(讣告|去世|逝世|身亡|殉职|遇难|死亡|尸体|遗体|自杀|轻生|坠亡|坠楼"
+    r"|猥亵|性侵|强奸|获刑|判刑|服刑|坐牢|杀人|凶杀|命案|投毒|拐卖|虐待|家暴"
+    r"|车祸|溺水|火灾|爆炸|坍塌|地震|洪水|泥石流|事故|严重意外"
+    r"|癌|绝症|病危|感染|确诊"
+    r"|谣言|辟谣|维权|讨薪|欠薪|破产|爆雷|跑路|诈骗|传销|退保"
+    # 案件/纠纷类：热榜标题的高发区，当搜索词既不像人搜也不该搜
+    r"|失联|遇害|被杀|刺伤|砍伤|殴打|霸凌|痛哭|裁决|判决|起诉|被捕|落网|涉嫌"
+    # 新闻主角开头：没人会这么搜（男子洗手池里画出西游记 / 女子地铁上…）
+    r"|^(男子|女子|小伙|大爷|大妈|老人|男童|女童|少年|少女|司机|游客))"
 )
 
 
@@ -1095,6 +1135,16 @@ def _parse_chains(text):
     return chains
 
 
+# 名字里带这些的多半会先写一段思考（DeepSeek 的 flash / reasoner、通义 qwq、o 系列…）。
+# 只是「猜」：猜错了顶多多发一个空参数，服务商不认识就当没写。
+_REASONING_HINT = re.compile(r"(reason|think|\bflash\b|qwq|\br1\b|o[134](?:[-_]|$)|gpt-5)", re.I)
+_THINK_OFF_OK = None      # None 没试过 / True 服务商认 thinking 参数 / False 不认，以后别再带
+
+
+def _is_reasoning_model(name=""):
+    return bool(_REASONING_HINT.search(str(name or "")))
+
+
 def _ai_hotwords(pool, want, diag=None):
     """调 DeepSeek 生成搜索词，返回 (chains, usage)：chains 是 [[词,词,...], ...]，
     每组 2–3 条，组内顺序有意义（第 1 条主题、后两条追问），脚本靠它做「联动搜索」。
@@ -1106,12 +1156,15 @@ def _ai_hotwords(pool, want, diag=None):
 
     推理模型（deepseek-flash 这类）会把预算全花在 thinking 上，正文一个字没写就
     撞到上限。**reasoning_content 里的内容是思考过程，绝不能当词表用**——里面是
-    「额外4条短；中总28」这种自言自语。这时只做一件事：放大预算重试一次。"""
-    sample = pool[:90]           # 只喂 90 条：省 token，也避免长尾垃圾把模型带偏
+    「额外4条短；中总28」这种自言自语。两条路一起走：
+      ① 请求里带 thinking=disabled（多数中转认，不认就 400，自动去掉重发）；
+      ② 关不掉就一次给足预算（直接按 retry_tokens 起步，别先撞墙再重试）。
+    """
+    sample = pool[:AI_FEED_N]   # 只喂前 N 条：省 token，也避免长尾垃圾把模型带偏
     titles = "\n".join(f"{i}. {w}" for i, w in enumerate(sample, 1))
     prompt = _AI_PROMPT.format(want=want, titles=titles)
 
-    def call(max_tokens, extra=""):
+    def call(max_tokens, extra="", think_off=False):
         body = {
             "model": AI_MODEL,
             "messages": [{"role": "user", "content": prompt + extra}],
@@ -1119,6 +1172,10 @@ def _ai_hotwords(pool, want, diag=None):
             "max_tokens": max_tokens,
             "stream": False,
         }
+        if think_off:
+            # 兼容写法：DeepSeek v3.2 / 智谱 / 多数 OpenAI 兼容中转都认这个；
+            # 不认识的服务商会忽略或 400，下面捕获后去掉参数重发一次。
+            body["thinking"] = {"type": "disabled"}
         req = urllib.request.Request(
             f"{AI_BASE_URL}/chat/completions",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -1131,31 +1188,48 @@ def _ai_hotwords(pool, want, diag=None):
                 raw = r.read().decode("utf-8", "ignore")
         except urllib.error.HTTPError as e:
             detail = e.read()[:400].decode("utf-8", "ignore")
+            if think_off and e.code in (400, 404, 422):
+                # 服务商不认 thinking 参数 → 去掉重发，并记住这条通道别再带
+                globals()["_THINK_OFF_OK"] = False
+                return call(max_tokens, extra, False)
             if diag is not None:
                 diag.update({"model": AI_MODEL, "http": e.code, "detail": detail})
             raise RuntimeError(f"HTTP {e.code} {detail[:160]}") from None
         data = json.loads(raw)
         choice = (data.get("choices") or [{}])[0] or {}
         msg = choice.get("message") or {}
+        if think_off:
+            globals()["_THINK_OFF_OK"] = True
         return ((msg.get("content") or "").strip(),
                 (msg.get("reasoning_content") or msg.get("reasoning") or "").strip(),
                 choice, data)
 
-    # 中文输出留足预算：48 条词约 20 行 × 25~30 字。推理模型还要额外留思考的量。
+    want_off = AI_THINKING == "off" or (AI_THINKING == "auto" and _is_reasoning_model(AI_MODEL))
+    if _THINK_OFF_OK is False:      # 之前吃过 400：这次别带了
+        want_off = False
+
+    # 中文输出留足预算：48 条词约 20 行 × 25~30 字。
+    # 关不掉思考的推理模型直接按 retry_tokens 起步——先给 4000 撞一次墙再重试，
+    # 等于白等一整轮（一次思考十几秒）。
     first_max = max(AI_MAX_TOKENS, want * 26)
-    text, think, choice, data = call(first_max)
+    if _is_reasoning_model(AI_MODEL) and not want_off:
+        first_max = max(first_max, AI_RETRY_TOKENS)
+    text, think, choice, data = call(first_max, think_off=want_off)
     usage = data.get("usage") or {}
     chains = _parse_chains(text)
     first_finish = choice.get("finish_reason")
-    retried, used_max = False, first_max
+    retried, used_max, used_off = False, first_max, want_off
 
-    # 被 max_tokens 截断 → 翻三倍预算重来一次（上限 8192，DeepSeek 单次输出上限）
-    if first_finish == "length" and sum(len(c) for c in chains) < want:
+    # 没出词 / 被截断 → 放大预算 + 强行关思考，再来一次
+    if sum(len(c) for c in chains) < want and (first_finish == "length" or not text):
         retried = True
-        used_max = min(8192, max(AI_RETRY_TOKENS, want * 60))
+        used_max = max(first_max, AI_RETRY_TOKENS)
+        used_off = True
         try:
             t2, th2, ch2, d2 = call(
-                used_max, "\n\n直接输出词表。不要写任何思考过程、计划、数量统计或说明。")
+                used_max,
+                "\n\n直接输出词表。不要写任何思考过程、计划、数量统计或说明。",
+                think_off=True)
             c2 = _parse_chains(t2)
             u2 = d2.get("usage") or {}
             usage = {
@@ -1177,6 +1251,7 @@ def _ai_hotwords(pool, want, diag=None):
             "first_finish": first_finish,
             "retried": retried,
             "max_tokens": used_max,
+            "think_off": used_off,
             "content_len": len(text),
             "think_len": len(think),
             "think_head": think[:120],
@@ -1199,6 +1274,8 @@ def _ai_diag_brief(diag):
         parts.append(f"HTTP {diag['http']}")
     if diag.get("model"):
         parts.append(f"model={diag['model']}")
+    if diag.get("think_off"):
+        parts.append("已关思考")
     if diag.get("finish"):
         parts.append(f"finish={diag['finish']}")
     if "content_len" in diag:
@@ -1279,13 +1356,17 @@ def _distribute(words, n_accounts, per):
 
 
 def _direct_ok(w):
-    """直采候选：短 + 无媒体腔 + 不是帖子体/赛事公告 + 纯中文常用字。宁缺毋滥。"""
+    """直采候选：5~10 字 + 无媒体腔 + 不是帖子体/赛事公告 + 纯中文常用字。宁缺毋滥。"""
     w = (w or "").strip()
     if not _word_ok(w):
         return False
-    if len(w) > HOTWORD_DIRECT_MAXLEN:
+    if not (HOTWORD_DIRECT_MINLEN <= len(w) <= HOTWORD_DIRECT_MAXLEN):
         return False
     if HOTWORD_MEDIA.search(w) or HOTWORD_DIRECT_BAD.search(w):
+        return False
+    if HOTWORD_NEGATIVE.search(w):
+        return False
+    if HOTWORD_DIRECT_EVENT_ON and HOTWORD_DIRECT_EVENT.search(w):
         return False
     # 直采只要纯中文：混了字母/数字的九成是型号、赛事代号或乱码
     # （FM27足球经理、xg对战dk、伴奏探oo偵），AI 那边会处理带英文的真词
@@ -1300,12 +1381,15 @@ def _direct_ok(w):
 
 
 def _soft_ok(w):
-    """兜底用的宽松版：不要求 6 字以内，但仍不许帖子体/媒体腔/型号代号。
-    AI 挂掉时用它挑热搜词，避免「临时超短趋势楼交流贴」这类词直接进词表。"""
+    """兜底用的宽松版：不套直采那套 5~10 字区间（放宽到 8 字内），但仍不许帖子体/
+    媒体腔/型号代号/负面事件。AI 挂掉时用它挑热搜词，避免「临时超短趋势楼交流贴」
+    这类词直接进词表。"""
     w = (w or "").strip()
     if not _word_ok(w) or len(w) > 8:
         return False
     if HOTWORD_MEDIA.search(w) or HOTWORD_DIRECT_BAD.search(w):
+        return False
+    if HOTWORD_NEGATIVE.search(w):
         return False
     if not re.fullmatch(r"[\u4e00-\u9fa5]+", w):
         return False
@@ -1407,15 +1491,20 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
         tier3 = [w for w in pool if w not in taken and _soft_ok(w)]
         taken |= set(tier3)
         extra = tier1 + tier2 + tier3
-        # 第四档：干净词实在凑不够才用未过滤的热搜词。签到比词好看重要，
-        # 但会用 meta["loose_words"] 标出多少条走了这一档，日志里能看到。
+        # 第四档：干净词实在凑不够才用「未过筛但至少不脏」的热搜词。签到比词好看重要，
+        # 但**不能什么都不挡**：这一档原来直接取池子原句，AI 一挂（模型名错/额度用光/
+        # 推理模型把预算烧光）当天的词表就全成了新闻标题——
+        # 「那威家属发布讣告」「男子假扮女童隔空猥亵获刑15年半」「男子打工感染病菌去世」。
+        # 现在这一档仍要挡掉负面/灾难/犯罪、媒体腔和帖子体，挡完不够就少几条，
+        # 不再往里硬塞。meta["loose_words"] 记的是这一档还剩多少条，日志里能看到。
         short = max(0, need - len(extra))
-        # 先短后长：pool 里现在有掘金那种 20~30 字的技术标题（给 AI 当素材没问题，
-        # 直接当搜索词就太长），所以兜底只先取 20 字以内的，实在不够才放宽。
         if short:
-            cand4 = [w for w in pool if w not in taken and len(w) <= 20]
-            if len(cand4) < short:
-                cand4 += [w for w in pool if w not in taken and len(w) > 20]
+            cand4 = [w for w in pool
+                     if w not in taken and 4 <= len(w) <= 14
+                     and not HOTWORD_NEGATIVE.search(w)
+                     and not HOTWORD_MEDIA.search(w)
+                     and not HOTWORD_DIRECT_BAD.search(w)
+                     and not (HOTWORD_DIRECT_EVENT_ON and HOTWORD_DIRECT_EVENT.search(w))]
             tier4 = cand4[:short]
         else:
             tier4 = []
@@ -1425,6 +1514,11 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
             chains = chains + [[w] for w in extra]
             words = words + extra
             source = "ai+hotboard" if source == "ai" else "hotboard"
+        if len(words) < target:
+            # 挡完负面/媒体腔/帖子体还不够：当天热榜里能直接当搜索词的就这么多。
+            # 少几条不影响签到（脚本按拿到的词搜），但要说清不是抓词接口坏了。
+            logger.warning(f"   ⚠️ 可用热搜词只有 {len(words)} 条（目标 {target}）——"
+                           f"负面/媒体腔/帖子体挡住后不够，词表少几条不影响签到")
 
     if not words:
         meta["source"] = "none"
@@ -1625,7 +1719,7 @@ def generate_hotwords(accounts):
                     f" / 出 {u.get('completion_tokens', '?')}）")
     if meta["direct_used"]:
         logger.info(f"   📌 直采 {meta['direct_used']} 条/号（候选 {meta['direct_cand']} 条，"
-                    f"已剔媒体腔 / 超 {HOTWORD_DIRECT_MAXLEN} 字的长标题）")
+                    f"已剔媒体腔 / 不在 {HOTWORD_DIRECT_MINLEN}~{HOTWORD_DIRECT_MAXLEN} 字的标题）")
     elif meta["direct"]:
         logger.info(f"   📌 想直采 {meta['direct']} 条/号，可用候选只有 {meta['direct_cand']} 条"
                     f" → 差额由热搜词补")
