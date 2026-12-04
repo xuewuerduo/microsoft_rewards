@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 
 import os
 import re
@@ -723,18 +723,48 @@ _AI_PROMPT = """下面是今天各平台热榜抓到的标题（原始、带媒�
 4. 剔除站点用语和版本号（下载、破解、官网、生成器、输入法、客服、v01350 这类）
 5. 剔除「没有可搜实体」的梗词（如"懦夫""八仙""突如其来的"），真人不会搜这种
 6. 剔除灾难、死亡、事故类负面话题（普通人不会主动搜这些）
-7. 每 2–3 条构成一个话题链：第 1 条是主题词，后面是围绕它的自然追问
-   例：空气炸锅 → 空气炸锅 薯条 几分钟 → 空气炸锅怎么清洗
+7. 一行输出一组「话题链」，**组内用 | 分隔**，每组 2–3 条；组内第 1 条是主题词，
+   后 1–2 条是围绕它的自然追问。例：
+   空气炸锅 | 空气炸锅 薯条 几分钟 | 空气炸锅怎么清洗
+   失眠 | 失眠 褪黑素 有用吗
 8. 像人打字：允许口语（咋、能不能、值不值、是不是），不要每条都写成"XX是什么"
-9. 一行一条，不要编号、不要分类标题、不要任何解释
+9. 不要编号、不要分类标题、不要任何解释
 
 今天的标题：
 {titles}"""
 
 
+def _parse_chains(text):
+    """把模型输出解析成「话题链」列表：[[主题, 追问, 追问], ...]。
+    主格式是「一行一组、组内用 | 分隔」——比空行分组抗噪：模型漏一个空行不会把两组黏在一起。
+    没有 | 的旧格式仍兼容（按空行分组）。每组最多 3 条，全局去重。"""
+    raw_lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    if any("|" in ln for ln in raw_lines):
+        groups = [ln.split("|") for ln in raw_lines]
+    else:
+        groups = [g.splitlines() for g in re.split(r"\n\s*\n", text or "")]
+
+    chains, seen = [], set()
+    for group in groups:
+        chain = []
+        for item in group:
+            w = re.sub(r"^\s*\d+\s*[\.、\)]\s*", "", str(item))      # 顺手剥掉「1. 」
+            w = re.sub(r"^[\-\*\s]+|[\s]+$", "", w).strip()
+            if not w or w in seen or not _word_ok(w):
+                continue
+            seen.add(w)
+            chain.append(w)
+            if len(chain) >= 3:          # 一组最多 3 条，长链会吃掉半轮配额
+                break
+        if chain:
+            chains.append(chain)
+    return chains
+
+
 def _ai_hotwords(pool, want):
-    """调 DeepSeek 生成搜索词，返回 (words, usage)。失败由调用方兜底。
-    只用标准库 urllib；非 200 直接抛 RuntimeError（错误信息带响应正文前 160 字）。"""
+    """调 DeepSeek 生成搜索词，返回 (chains, usage)：chains 是 [[词,词,...], ...]，
+    每组 2–3 条，组内顺序有意义（第 1 条主题、后两条追问），脚本靠它做「联动搜索」。
+    失败由调用方兜底。只用标准库 urllib；非 200 直接抛 RuntimeError。"""
     sample = pool[:90]           # 只喂 90 条：省 token，也避免长尾垃圾把模型带偏
     titles = "\n".join(f"{i}. {w}" for i, w in enumerate(sample, 1))
     body = {
@@ -760,19 +790,38 @@ def _ai_hotwords(pool, want):
     data = json.loads(raw)
     text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     usage = data.get("usage") or {}
-    words, seen = [], set()
-    for line in text.splitlines():
-        w = re.sub(r"^\s*\d+\s*[\.、\)]\s*", "", line)      # 顺手剥掉「1. 」
-        w = re.sub(r"^[\-\*\s]+", "", w).strip()
-        if not w or w in seen or not _word_ok(w):
-            continue
-        seen.add(w)
-        words.append(w)
-    return words, usage
+    return _parse_chains(text), usage
+
+
+def _distribute_chains(chains, n_accounts, per):
+    """按「整组」分给每个账号：组不会被拆开（拆了联动就断了）。
+    多账号时每号只取 70%~95% 的组，让集合天然不同（否则池子刚好够 per 条时，
+    每个号都会把全部组拿走，词表一模一样）。"""
+    if not chains:
+        return [{"chains": [], "words": []} for _ in range(n_accounts)]
+    out, seen_sets = [], []
+    for _ in range(n_accounts):
+        picked, words = [], []
+        for _try in range(10):
+            pool = chains[:]
+            random.shuffle(pool)
+            keep = len(pool) if n_accounts == 1 else max(1, int(len(pool) * random.uniform(0.70, 0.95)))
+            picked, words, n = [], [], 0
+            for ch in pool[:keep]:
+                if n >= per and picked:
+                    break
+                picked.append(list(ch))
+                words.extend(ch)
+                n += len(ch)
+            if not any(set(words) == s for s in seen_sets):
+                break
+        seen_sets.append(set(words))
+        out.append({"chains": picked, "words": words})
+    return out
 
 
 def _distribute(words, n_accounts, per):
-    """给每个账号分一组：允许重叠，但集合不能完全相同（避免多号搜出同一批词）。"""
+    """纯词表分发（热搜兜底用）：允许重叠，但集合不能完全相同。"""
     if not words:
         return [[] for _ in range(n_accounts)]
     out, seen_sets = [], []
@@ -801,12 +850,28 @@ def _read_hotwords_state():
         return {}
 
 
+def _acc_words(v):
+    """账号条目里的扁平词表（兼容旧格式：直接是一个 list）"""
+    if isinstance(v, dict):
+        return list(v.get("words") or [])
+    return list(v or [])
+
+
+def _acc_chains(v):
+    """账号条目里的「真话题链」（≥2 条）。补齐时产生的单条组不算链，
+    脚本会当独立词随机抽，不会占用每轮 2 条链的名额。"""
+    if isinstance(v, dict):
+        return [list(c) for c in (v.get("chains") or []) if c and len(c) >= 2]
+    return []
+
+
 def _save_hotwords_state(day, source, mapping):
     try:
         Path(HOTWORDS_DIR).mkdir(parents=True, exist_ok=True)
         with open(_hotwords_state_path(), "w", encoding="utf-8") as f:
             json.dump({"date": day, "source": source,
-                       "names": {k: len(v) for k, v in mapping.items()},
+                       "names": {k: len(_acc_words(v)) for k, v in mapping.items()},
+                       "chains": {k: len(_acc_chains(v)) for k, v in mapping.items()},
                        "at": int(time.time() * 1000)}, f, ensure_ascii=False, indent=2)
     except Exception as e:
         logger.warning(f"⚠️ 写搜索词状态失败：{e}")
@@ -814,13 +879,17 @@ def _save_hotwords_state(day, source, mapping):
 
 def _write_hotwords(mapping, source, day):
     """每账号一个文件（+ noVNC 静态目录双写），并写进内存供 47831 接口应答。
-    文件格式与热搜接口一致（data[].title），脚本可以直接复用解析逻辑。"""
-    for name, words in mapping.items():
+    `data[].title` 保持扁平（脚本兜底 / 旧版都能读）；
+    `chains` 是话题链分组，脚本靠它把一组词连着搜。"""
+    for name, item in mapping.items():
+        chains = _acc_chains(item)          # 只写 ≥2 条的组（单条从 data 里随机抽）
+        words = list(item.get("words") or [w for c in chains for w in c])
         payload = {
             "name": name,
             "date": day,
             "source": source,
             "count": len(words),
+            "chains": chains,
             "generatedAt": int(time.time() * 1000),
             "data": [{"title": w} for w in words],
         }
@@ -879,7 +948,8 @@ def generate_hotwords(accounts):
     logger.info(f"🔤 每日搜索词：每账号 {per} 条，共 {len(names)} 个账号"
                 f"（{('模型 ' + AI_MODEL) if AI_API_KEY else '未配 AI_API_KEY，走热搜'}）")
     pool = _fetch_hot_pool()
-    words, source, usage = [], "", {}
+    chains, source, usage = [], "", {}
+    words = []
 
     if not AI_API_KEY:
         logger.info("   · 未配置 AI_API_KEY → 直接用热搜词兜底")
@@ -889,11 +959,13 @@ def generate_hotwords(accounts):
         want = max(per + 20, int(per * len(names) * 0.7))
         try:
             t0 = time.time()
-            words, usage = _ai_hotwords(pool, want)
+            chains, usage = _ai_hotwords(pool, want)
+            words = [w for c in chains for w in c]
             if len(words) >= per:
                 source = "ai"
-                logger.info(f"   🤖 AI 生成 {len(words)} 条（{AI_MODEL}，{time.time()-t0:.1f}s，"
-                            f"token 入 {usage.get('prompt_tokens', '?')} / 出 {usage.get('completion_tokens', '?')}）")
+                logger.info(f"   🤖 AI 生成 {len(words)} 条 / {len(chains)} 组话题链（{AI_MODEL}，"
+                            f"{time.time()-t0:.1f}s，token 入 {usage.get('prompt_tokens', '?')}"
+                            f" / 出 {usage.get('completion_tokens', '?')}）")
             else:
                 logger.warning(f"   ⚠️ AI 只给出 {len(words)} 条（每账号要 {per} 条）→ 用热搜词补齐")
                 source = "ai"
@@ -905,20 +977,29 @@ def generate_hotwords(accounts):
         have = set(words)
         extra = [w for w in pool if w not in have]
         words = words + extra
+        # 补齐的词单独成组（每组 1 条）：脚本只把 ≥2 条的组当「联动链」，
+        # 所以它们仍按独立词随机抽，不会打断真正的链。
+        chains = chains + [[w] for w in extra]
         source = "ai+hotboard" if words and source == "ai" else ("hotboard" if extra else source)
 
     if not words:
         logger.warning("   ⚠️ 既没拿到 AI 词也没拿到热搜词 → 脚本会用自带词池，不影响签到")
         return
 
-    mapping = dict(zip(names, _distribute(words, len(names), per)))
+    real_chains = [c for c in chains if len(c) >= 2]
+    if real_chains:
+        mapping = dict(zip(names, _distribute_chains(chains, len(names), per)))
+    else:
+        mapping = {n: {"chains": [], "words": ws}
+                   for n, ws in zip(names, _distribute(words, len(names), per))}
     _write_hotwords(mapping, source, day)
     _save_hotwords_state(day, source, mapping)
     for n in names:
-        logger.info(f"   ✅ {n:<10} {len(mapping[n]):>3} 条 → {HOTWORDS_DIR}/{n}.json"
+        cw, cc = len(_acc_words(mapping[n])), len(_acc_chains(mapping[n]))
+        logger.info(f"   ✅ {n:<10} {cw:>3} 条 / {cc:>2} 组链 → {HOTWORDS_DIR}/{n}.json"
                     f"（接口 /zy-hotwords.json?name={n}）")
     if len(names) > 1:
-        sets = [set(v) for v in mapping.values()]
+        sets = [set(_acc_words(v)) for v in mapping.values()]
         dup = len(names) - len({frozenset(s) for s in sets})
         if dup:
             logger.warning(f"   ⚠️ 有 {dup} 个账号的词表完全相同（词池太小），建议调大 AI_WORDS_PER_ACCOUNT")

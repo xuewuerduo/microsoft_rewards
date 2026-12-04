@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.2.1
+// @version      1.2.2
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -362,6 +362,12 @@ const __scBgKeepAlive = (function() {
             "天气预报", "今日新闻热点", "美食食谱家常菜", "旅游攻略", "健康养生知识",
             "科技资讯", "电影推荐", "股票行情", "体育赛事", "历史上的今天"
         ],
+        /* ── 话题链执行状态（运行时，不落盘）──
+           容器下发的词池带 `chains`，每组 2–3 条、组内顺序有意义（主题 → 追问）。
+           队列非空时下一个词必须取队列里的，走完才允许开新链。 */
+        wordQueue: [],
+        wordChainRound: null,      // { chains: n } 本轮已开几条链
+        usedQueries: null,         // 本轮已搜过的词（doSearch 里挂上来，避免链内撞重复）
         apiConfig: {
             /* 老配置值是 "uapis"，语义等于现在的 auto（三级链），统一归一化，
                否则下拉框会显示成空值、用户以为配置丢了。 */
@@ -393,6 +399,9 @@ const __scBgKeepAlive = (function() {
                 /* true = 这批词是 zy.py 按账号生成、经 47831 下发的当日词池。
                    它每账号只有几十条，不能拿「≥ MIN(100)」当复用条件，否则每轮都重抓一遍。 */
                 fromContainer: !!_hotPersist.cache.fromContainer,
+                /* 话题链：zy.py 生成时按「主题 → 追问」分好组，每组 2–3 条。
+                   只有容器词池才有；自己抓的热搜没有这层结构，是空数组。 */
+                chains: Array.isArray(_hotPersist.cache.chains) ? _hotPersist.cache.chains : [],
                 at: Number(_hotPersist.cache.at) || 0,
                 failAt: Number(_hotPersist.cache.failAt) || 0,       // 三级全挂时间点，3 分钟静默退避
                 date: Number(_hotPersist.cache.date) || 0,           // 词池是哪天拉的：当天复用、跨天重拉
@@ -2053,8 +2062,18 @@ const __scBgKeepAlive = (function() {
                         if (t) words.push(t);
                     }
                     if (words.length < 20) continue;      // 太少当没拿到，避免半截词池
+                    /* 话题链：只认 ≥2 条的组（单条没有联动价值，当普通词用） */
+                    const chains = [];
+                    if (Array.isArray(j.chains)) {
+                        for (const c of j.chains) {
+                            if (!Array.isArray(c)) continue;
+                            const g = c.map(x => String(x || "").trim()).filter(Boolean);
+                            if (g.length >= 2) chains.push(g);
+                        }
+                    }
                     return {
                         words: words,
+                        chains: chains,
                         source: String(j.source || ""),
                         name: String(j.name || ""),
                         date: String(j.date || ""),
@@ -6864,6 +6883,7 @@ const __scBgKeepAlive = (function() {
                 cache.source = "";
                 cache.apiName = "";
                 cache.fromContainer = false;
+                cache.chains = [];
                 cache.at = 0;
                 cache.failAt = 0;
                 cache.date = 0;
@@ -6892,6 +6912,7 @@ const __scBgKeepAlive = (function() {
                 const cw = await PortResolver.fetchContainerWords();
                 if (cw && Array.isArray(cw.words) && cw.words.length >= 20) {
                     cache.list = cw.words.slice();
+                    cache.chains = Array.isArray(cw.chains) ? cw.chains : [];
                     cache.source = cw.source ? ("container:" + cw.source) : "container";
                     cache.apiName = "zy-hotwords";
                     cache.fromContainer = true;
@@ -6903,6 +6924,7 @@ const __scBgKeepAlive = (function() {
                     const mineName = String(PortResolver.accountName || "");
                     const mismatch = want && mineName && want !== mineName;
                     Utils.log("🔥", `使用容器搜索词：${cw.words.length} 条`
+                        + (Array.isArray(cw.chains) && cw.chains.length ? ` / ${cw.chains.length} 组话题链` : " / 无话题链")
                         + `（${mismatch ? `⚠️ 没拿到本账号的，用的是 ${want} 的兜底池` : `账号 ${want || "?"}`}`
                         + `，来源 ${cw.source === "ai" ? "AI 生成" : cw.source === "hotboard" ? "热搜兜底" : (cw.source || "?")}）`);
                     return;
@@ -6957,6 +6979,7 @@ const __scBgKeepAlive = (function() {
             cache.source = srcTags.length ? "mixed" : "";
             cache.apiName = srcTags.join(" ");
             cache.fromContainer = false;      // 这批是自己抓的，别让下一轮误判成容器词池
+            cache.chains = [];                // 热搜没有话题链结构，别把上一轮的链带进来
             cache.at = Date.now();
             cache.failAt = 0;
             /* 只有拿到真接口词（uapis / 二级源）才记日期、完成「一天一次」；
@@ -7082,9 +7105,84 @@ const __scBgKeepAlive = (function() {
             return word.substring(0, Utils.randomRange(20, 32));
         },
 
+        /* ── 话题链联动（模式 A）──
+           词池里 `chains` 每组 2–3 条、组内顺序有意义（主题 → 追问），就像人搜完一个念头
+           顺手续问两句。规则：
+           ① 每轮最多开 2 条链，链内必定连着搜（间隔仍走原来的 180±15 秒节拍）；
+           ② 链与链之间、以及链外的词全部随机，不按文件顺序跑；
+           ③ 开链前掷一次骰子，没中就先随机搜个独立词——人不会一上来就顺着钻；
+           ④ 已开过的链记在 GM 里（按日期+账号），跨轮不重复，一天下来每条链只走一次；
+           ⑤ 拿不到容器词（走了热搜兜底）时 `chains` 为空，这里全部返回空 → 行为与以前一致。 */
+        CHAIN_MAX_PER_ROUND: 2,      // 每轮最多走几条完整链
+        CHAIN_START_PROB: 0.55,      // 队列空时，这一条是否开新链
+
+        chainState() {
+            const today = Utils.getTodayNum();
+            const name = String(PortResolver.accountName || "");
+            const raw = GM_getValue("Config.wordChainState", null);
+            const st = (raw && typeof raw === "object") ? raw : {};
+            if (Number(st.date) !== today || String(st.name || "") !== name) {
+                return { date: today, name: name, used: [] };
+            }
+            return { date: today, name: name, used: Array.isArray(st.used) ? st.used : [] };
+        },
+
+        saveChainState(st) {
+            try { GM_setValue("Config.wordChainState", st); } catch (_) {}
+        },
+
+        /* 下一个词：优先从当前链的队列里取，队列空且还有额度时才考虑开新链。
+           返回 "" 表示「这条不用链」，调用方回落到随机抽词。 */
+        nextChainWord() {
+            const queue = RewardsAuto.wordQueue;
+            if (queue && queue.length) {
+                /* 链里出现「今天已经搜过」的词就丢掉接着取下一条，
+                   否则外层去重会改成随机词、把链打断。 */
+                const seen = RewardsAuto.usedQueries;
+                while (queue.length) {
+                    const w = queue.shift();
+                    if (!seen || !seen.has(w)) return w;
+                }
+                return "";
+            }
+
+            const chains = RewardsAuto.apiConfig.cache.chains;
+            if (!Array.isArray(chains) || !chains.length) return "";
+
+            if (!RewardsAuto.wordChainRound) RewardsAuto.wordChainRound = { chains: 0 };
+            const round = RewardsAuto.wordChainRound;
+            if (round.chains >= this.CHAIN_MAX_PER_ROUND) return "";
+            if (Math.random() > this.CHAIN_START_PROB) return "";
+
+            const st = this.chainState();
+            const used = new Set(st.used);
+            const open = [];
+            for (let i = 0; i < chains.length; i++) {
+                if (used.has(i)) continue;
+                if (Array.isArray(chains[i]) && chains[i].length >= 2) open.push(i);
+            }
+            if (!open.length) return "";
+
+            const idx = open[Utils.randomRange(0, open.length - 1)];
+            st.used.push(idx);
+            this.saveChainState(st);
+            round.chains++;
+
+            const chain = chains[idx].slice();
+            RewardsAuto.wordQueue = chain.slice(1);
+            Utils.log("🧵", `话题链 ${round.chains}/${this.CHAIN_MAX_PER_ROUND}：${chain.join(" → ")}`);
+            return chain[0];
+        },
+
         /* 搜索词入口：只从本轮任务开始时加载的列表随机抽，绝不发请求、不打接口日志。
            列表为空（offline / 本轮获取失败）时才用内置随机词。 */
         async getHotSearchWord() {
+            /* ① 话题链优先：容器词池带链时，链内必定连着搜 */
+            try {
+                const chained = this.nextChainWord();
+                if (chained) return chained;
+            } catch (_) { /* 链出了问题就当没有，绝不因此中断搜索 */ }
+
             const picked = this.pickHotWord(RewardsAuto.apiConfig.cache.list);
             if (picked) return picked;
             const keywords = ["天气预报", "今日新闻", "体育赛事", "股票行情", "电影推荐", "科技资讯", "美食食谱", "旅游攻略", "历史上的今天", "健康常识"];
@@ -9439,6 +9537,7 @@ const __scBgKeepAlive = (function() {
                 if (b > 0) lastBalance = b;
             } catch (_) {}
             const usedQueries = new Set();
+            RewardsAuto.usedQueries = usedQueries;   // 给话题链用：链里已搜过的词直接跳过，不打断链
             const pickPoolWord = () => RewardsAuto.searchPool[Utils.randomRange(0, RewardsAuto.searchPool.length - 1)];
 
             Utils.log("🔍", `单轮搜索 ${deadlineMin} 分钟（到点交班，未做完的配额留到下一次定时唤醒），间隔 ${Math.round(gap / 1000)}±${SEARCH_PACER.JITTER_MS / 1000} 秒，还差 ${Math.max(0, max - progress)} 分（约 ${needed} 次搜索）`);
