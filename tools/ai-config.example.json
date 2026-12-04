@@ -1,12 +1,27 @@
 {
-  "api_key": "sk-在这里填你的DeepSeek密钥",
-  "base_url": "https://api.deepseek.com",
-  "model": "deepseek-chat",
+  "_说明1": "最简单：一个聚合平台（一个 key 一个地址，只换模型名），按顺序降级：",
+  "api_key": "sk-聚合平台的key",
+  "base_url": "https://你的聚合站/v1",
+  "models": ["deepseek-chat", "deepseek-flash"],
 
-  "_models_说明": "要按顺序降级就加 models 数组（v1.2.16 起）。前一条出够了就不问后一条；出词不够或报错（key 失效 401/402、限流、模型名不存在）自动换下一条，可以跨平台。每条只需 model，base_url/api_key 不写就继承上面的。例：[\"deepseek-chat\", {\"model\":\"qwen-max\",\"base_url\":\"https://dashscope.aliyuncs.com/compatible-mode/v1\",\"api_key\":\"sk-qwen\"}]。不配就是单条。",
+  "_说明2": "多个平台（key / 地址各不相同）改用 platforms 数组（v1.2.17 起），",
+  "_说明3": "一个元素一个平台，顺序即优先级：平台内模型从前往后试；key 失效整站跳过，落到下一个平台。",
+  "_说明4": "name 是平台名称（纯展示，日志里显示「平台名·模型名」），可写可不写。示例：",
+  "_platforms_示例": [
+    {"name": "聚合站A",
+     "base_url": "https://a.example.com/v1",
+     "api_key": "sk-aaa",
+     "models": ["deepseek-chat", "deepseek-flash"]},
+    {"name": "DeepSeek官方",
+     "base_url": "https://api.deepseek.com",
+     "api_key": "sk-bbb",
+     "models": ["deepseek-chat"]}
+  ],
 
   "temperature": 0.95,
   "timeout": 60,
   "words_per_account": 60,
-  "enable": true
+  "enable": true,
+
+  "_注意": "base_url 只写到 /v1，脚本自己拼 /chat/completions；模型名要用平台文档里的叫法。platforms 和 models 二选一即可，都不配就是单条，行为和最早版本一样。"
 }

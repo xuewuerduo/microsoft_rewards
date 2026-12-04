@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.16"
+__version__ = "1.2.17"
 
 import os
 import re
@@ -623,6 +623,7 @@ _AI_KEY_ALIAS = {
     "temperature": "temperature", "temp": "temperature",
     "wordsperaccount": "words_per_account", "words": "words_per_account",
     "enable": "enable", "enabled": "enable",
+    "platform": "name", "label": "name", "备注": "name",      # 平台名称，纯展示用
 }
 
 
@@ -707,44 +708,90 @@ AI_FEED_N = _ai_get(_AI_CONF, "feed_n", "AI_FEED_N", "90", int, lo=20, hi=320)
 def _ai_provider_list(conf):
     """把 AI_CONFIG 解析成「有序降级链」：前一条出够了就不问后一条。
 
-    三种写法都认（可以混着写）：
-      "models": ["deepseek-chat", "deepseek-flash"]          # 同平台换模型
-      "models": "deepseek-chat,deepseek-flash"               # 一行逗号分隔
-      "models": [{"model": "qwen-max",                         # 换平台
-                 "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-                 "api_key": "sk-xxx"}]
-    每条只写 model 也行，base_url / api_key 缺省继承顶层。一条都不配就是单条。
-    同一个 (base_url, model) 连续重复会被去掉，避免白等一轮。
+    写法一（推荐，两级结构）：platforms 数组，一个元素一个平台，顺序即优先级。
+    平台内模型从前往后试；key 失效（401/402）这个平台的每条都会失败，
+    等于整站跳过，自动落到下一个平台——正合「key 挂了换平台」的直觉：
+
+      "platforms": [
+        {"name": "聚合站A",                       # 平台名称，日志里显示它
+         "base_url": "https://a.example.com/v1",
+         "api_key": "sk-aaa",
+         "models": ["deepseek-chat", "deepseek-flash"]},
+        {"name": "DeepSeek官方",
+         "base_url": "https://api.deepseek.com",
+         "api_key": "sk-bbb",
+         "models": ["deepseek-chat"]}
+      ]
+
+    写法二（平铺，v1.2.16 起兼容）：models 数组，字符串继承顶层 base_url/api_key，
+    对象可自带 base_url/api_key/name 换平台：
+      "models": ["deepseek-chat", {"model": "qwen-max", "base_url": "...", "api_key": "..."}]
+      "models": "deepseek-chat,deepseek-flash"
+
+    "name"（别名 platform / label / 备注）纯展示：日志和诊断里显示「平台名·模型名」；
+    顶层写一个 name 可作为平铺字符串项的默认名。不写就只显示模型名。
+    models 也可以写成一行逗号串。同一个 (base_url, model) 重复会被去掉，避免白等一轮。
     """
+    top_name = str(conf.get("name") or "").strip()
+    out, seen = [], set()
+
+    def add(model, base_url, api_key, name):
+        model = str(model or "").strip()
+        if not model:
+            return
+        key = (base_url, model)
+        if key in seen:
+            return
+        seen.add(key)
+        out.append({"model": model, "base_url": base_url,
+                    "api_key": api_key, "name": name})
+
+    # 写法一：platforms 平台分块（先解析，优先级在前）
+    plats = conf.get("platforms")
+    if isinstance(plats, list):
+        for pl in plats:
+            if not isinstance(pl, dict):
+                continue
+            d = {_ai_norm_key(k): v for k, v in pl.items()}
+            pbase = str(d.get("base_url") or AI_BASE_URL).rstrip("/")
+            pkey = str(d.get("api_key") or AI_API_KEY).strip()
+            pname = str(d.get("name") or "").strip()
+            ms = d.get("models")
+            if isinstance(ms, str):
+                ms = [s.strip() for s in ms.split(",") if s.strip()]
+            elif not isinstance(ms, list):
+                ms = []
+            if not ms:
+                single = str(d.get("model") or "").strip()
+                if single:
+                    ms = [single]
+            for m in ms:
+                add(m, pbase, pkey, pname)
+
+    # 写法二：平铺 models（或 model 本身就是数组/逗号串）
     raw = conf.get("models")
+    if not raw:
+        m = conf.get("model")
+        if isinstance(m, list) or (isinstance(m, str) and "," in m):
+            raw = m
     if isinstance(raw, str):
         items = [s.strip() for s in raw.split(",") if s.strip()]
     elif isinstance(raw, list):
         items = list(raw)
     else:
         items = []
-
-    out, seen = [], set()
     for it in items:
         if isinstance(it, str) and it.strip():
-            p = {"model": it.strip(), "base_url": AI_BASE_URL, "api_key": AI_API_KEY}
+            add(it, AI_BASE_URL, AI_API_KEY, top_name)
         elif isinstance(it, dict):
             d = {_ai_norm_key(k): v for k, v in it.items()}      # 容许 apiKey / baseUrl
-            model = str(d.get("model") or "").strip()
-            if not model:
-                continue
-            p = {"model": model,
-                 "base_url": str(d.get("base_url") or AI_BASE_URL).rstrip("/"),
-                 "api_key": str(d.get("api_key") or AI_API_KEY).strip()}
-        else:
-            continue
-        key = (p["base_url"], p["model"])
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(p)
+            add(d.get("model"),
+                str(d.get("base_url") or AI_BASE_URL).rstrip("/"),
+                str(d.get("api_key") or AI_API_KEY).strip(),
+                str(d.get("name") or top_name).strip())
+
     if not out:
-        out = [{"model": AI_MODEL, "base_url": AI_BASE_URL, "api_key": AI_API_KEY}]
+        add(AI_MODEL, AI_BASE_URL, AI_API_KEY, top_name)
     return out
 
 
@@ -755,6 +802,14 @@ AI_PROVIDERS_OVERRIDE = None
 
 def _ai_providers():
     return AI_PROVIDERS_OVERRIDE or AI_PROVIDERS
+
+
+def _p_label(p):
+    """一条通道的显示名：配了 name（平台名称）就「平台名·模型名」，否则只显示模型名。"""
+    return f"{p['name']}·{p['model']}" if p.get("name") else p["model"]
+
+
+AI_MODEL_LABEL = _p_label(AI_PROVIDERS[0])      # 首选通道的显示名，写日志用
 
 
 
@@ -1217,7 +1272,7 @@ def _ai_one_provider(prov, prompt, want):
     """对一条 provider 出一次词（含撞上限后的放大重试）。
     返回 (chains, usage, info)，info 是给诊断用的现场记录。失败抛 RuntimeError。"""
     model, base_url, api_key = prov["model"], prov["base_url"], prov["api_key"]
-    info = {"model": model, "base_url": base_url}
+    info = {"model": model, "base_url": base_url, "name": prov.get("name", "")}
 
     def call(max_tokens, extra="", think_off=False):
         body = {
@@ -1340,11 +1395,11 @@ def _ai_hotwords(pool, want, diag=None, need=0):
         except Exception as e:
             last_err = e
             tries.append({"model": prov["model"], "base_url": prov["base_url"],
-                          "words": 0, "err": str(e)[:120]})
+                          "name": prov.get("name", ""), "words": 0, "err": str(e)[:120]})
             continue
         got = sum(len(c) for c in chains)
         tries.append({"model": prov["model"], "base_url": prov["base_url"],
-                      "words": got, "err": ""})
+                      "name": prov.get("name", ""), "words": got, "err": ""})
         if best is None or got > best[0]:
             best = (got, chains, usage, info)
         if got >= goal:
@@ -1377,7 +1432,8 @@ def _ai_diag_brief(diag):
     if diag.get("http"):
         parts.append(f"HTTP {diag['http']}")
     if diag.get("model"):
-        parts.append(f"model={diag['model']}")
+        nm = diag.get("name")
+        parts.append(f"model={nm + '·' + diag['model'] if nm else diag['model']}")
     tried = diag.get("tried") or []
     if len(tried) > 1:
         # 多模型降级链：说清前面几条为什么没用，否则只看最后一条会以为是配置写错
@@ -1386,9 +1442,11 @@ def _ai_diag_brief(diag):
         for t in tried[:-1]:
             why = t["err"][:40] if t["err"] else f"{t['words']} 条不够"
             host = str(t.get("base_url") or "").split("://")[-1].split("/")[0]
-            # 跨平台时同名模型看不出差别（两个平台都叫 deepseek-chat），带上域名才分得清
-            name = t["model"] if (not host or host == cur_host) else f"{t['model']}@{host}"
-            fail.append(f"{name}（{why}）")
+            # 优先用平台名；没配名字时靠域名区分跨平台同名模型
+            label = f"{t['name']}·{t['model']}" if t.get("name") else t["model"]
+            if not t.get("name") and host and host != cur_host:
+                label = f"{label}@{host}"
+            fail.append(f"{label}（{why}）")
         parts.append(f"换过 {len(tried) - 1} 个模型：" + "、".join(fail))
     if diag.get("think_off"):
         parts.append("已关思考")
@@ -1563,8 +1621,8 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     per_acc_direct = {}          # 每号真正补进去的直采词，收口后据此重算「实际直采」
     if not use_ai:
         meta["error"] = "已关闭 AI（--no-ai）"
-    elif not AI_API_KEY:
-        meta["error"] = "未配置 AI_API_KEY"
+    elif not any((p.get("api_key") or "").strip() for p in _ai_providers()):
+        meta["error"] = "未配置 AI key（顶层 api_key 和 platforms 里都没有）"
     elif not pool:
         meta["error"] = "热搜池为空"
     else:
@@ -1832,7 +1890,7 @@ def generate_hotwords(accounts):
     n_direct = max(0, min(int(round(per * HOTWORD_DIRECT_RATIO)), per - 10))
     logger.info(f"🔤 每日搜索词：每账号 {per} 条（AI {per - n_direct} + 直采 {n_direct}），"
                 f"共 {len(names)} 个账号"
-                f"（{('模型 ' + AI_MODEL) if AI_API_KEY else '未配 AI_API_KEY，走热搜'}）")
+                f"（{('模型 ' + AI_MODEL_LABEL) if AI_API_KEY else '未配 AI_API_KEY，走热搜'}）")
 
     t0 = time.time()
     mapping, meta = _build_word_mapping(names, per)
@@ -1840,7 +1898,7 @@ def generate_hotwords(accounts):
         logger.warning(f"   ⚠️ {meta['error']} → 这部分改用热搜词兜底")
     if meta["ai_words"]:
         u = meta["usage"] or {}
-        logger.info(f"   🤖 AI 生成 {meta['ai_words']} 条 / {meta['chains']} 组链（{AI_MODEL}，"
+        logger.info(f"   🤖 AI 生成 {meta['ai_words']} 条 / {meta['chains']} 组链（{AI_MODEL_LABEL}，"
                     f"{time.time()-t0:.1f}s，token 入 {u.get('prompt_tokens', '?')}"
                     f" / 出 {u.get('completion_tokens', '?')}）")
     if meta["direct_used"]:
@@ -5826,7 +5884,7 @@ def main():
         logger.info("  每日搜索词 = 关闭（AI_HOTWORDS_ENABLE=0，脚本走自己的热搜链路）")
     elif AI_API_KEY:
         src = "AI_CONFIG 整包" if AI_CONFIG_USED else "单项环境变量"
-        logger.info(f"  每日搜索词 = {AI_MODEL} · 每账号 {AI_WORDS_PER_ACCOUNT} 条"
+        logger.info(f"  每日搜索词 = {AI_MODEL_LABEL} · 每账号 {AI_WORDS_PER_ACCOUNT} 条"
                     f"（失败/额度不足自动退回热搜词）")
         logger.info(f"    · 配置来源：{src}   接口 {AI_BASE_URL}   temperature={AI_TEMPERATURE}"
                     f"   timeout={AI_TIMEOUT}s   key={AI_API_KEY[:5]}…{AI_API_KEY[-4:]}")

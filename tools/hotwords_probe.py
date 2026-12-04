@@ -49,7 +49,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.14"
+PROBE_VERSION = "1.0.15"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -114,6 +114,28 @@ def mask_key(k):
     return f"{k[:6]}…{k[-4:]}"
 
 
+def has_ai_key(zy):
+    """配没配 AI：platforms 写法把 key 分散在各平台块里，顶层 AI_API_KEY 是空的，
+    所以要整条链上看有没有任何一把 key。"""
+    if (getattr(zy, "AI_API_KEY", "") or "").strip():
+        return True
+    try:
+        return any((p.get("api_key") or "").strip() for p in zy._ai_providers())
+    except Exception:
+        return False
+
+
+def first_key(zy):
+    """链上第一把非空 key（用来脱敏显示）。"""
+    try:
+        for p in zy._ai_providers():
+            if (p.get("api_key") or "").strip():
+                return p["api_key"]
+    except Exception:
+        pass
+    return zy.AI_API_KEY
+
+
 def use_only_model(zy, model, base_url=None, api_key=None):
     """把这一轮的模型链收成一条（不动 AI_CONFIG / 面板配置）。
     如果这个名字本来就在配置的链里，沿用它的 base_url / api_key（跨平台也不会打错地址）。
@@ -134,7 +156,10 @@ def use_only_model(zy, model, base_url=None, api_key=None):
 
 
 def chain_desc(zy):
-    """把配置好的一条或多条模型压成一行，跨平台时带上网址，方便一眼确认配对了。"""
+    """把配置好的一条或多条模型压成一行，方便一眼确认配对了。
+    有平台名显示「平台名·模型名」；没配名字时跨平台带域名区分。"""
+    def lbl(p):
+        return f"{p['name']}·{p['model']}" if p.get("name") else p["model"]
     try:
         provs = zy._ai_providers() if hasattr(zy, "_ai_providers") else []
     except Exception:
@@ -143,8 +168,10 @@ def chain_desc(zy):
         return f"{zy.AI_MODEL} @ {zy.AI_BASE_URL}"
     hosts = {p["base_url"] for p in provs}
     if len(hosts) == 1:
-        return " → ".join(p["model"] for p in provs) + f" @ {provs[0]['base_url']}"
-    return " → ".join(f"{p['model']}@{p['base_url'].split('://')[-1].split('/')[0]}"
+        return " → ".join(lbl(p) for p in provs) + f" @ {provs[0]['base_url']}"
+    if all(p.get("name") for p in provs):
+        return " → ".join(lbl(p) for p in provs)
+    return " → ".join(f"{lbl(p)}@{p['base_url'].split('://')[-1].split('/')[0]}"
                       for p in provs)
 
 
@@ -277,9 +304,11 @@ def diagnose(zy):
         except Exception as e:
             print(f"  {label:<14} ✗ {type(e).__name__}: {e}")
 
-    if zy.AI_API_KEY:
+    if has_ai_key(zy):
         try:
-            u = urlparse(zy.AI_BASE_URL)
+            base = next((p["base_url"] for p in zy._ai_providers()
+                         if (p.get("api_key") or "").strip()), zy.AI_BASE_URL)
+            u = urlparse(base)
             port = u.port or (443 if u.scheme == "https" else 80)
             s = socket.create_connection((u.hostname, port), timeout=5)
             s.close()
@@ -582,7 +611,7 @@ def main():
     if _miss:
         print(f" ⚠️ 引擎偏旧  缺 {'、'.join(_miss)} —— 这几项这轮不生效")
         print(f"             面板里的 {engine} 要重传 tools/zy.py 才会更新")
-    if use_ai and zy.AI_API_KEY:
+    if use_ai and has_ai_key(zy):
         think = getattr(zy, "AI_THINKING", "-")
         if a.compare:
             print(f" 模型   对比 {a.compare} @ {zy.AI_BASE_URL}（思考 {think}）")
@@ -594,13 +623,13 @@ def main():
                 n_prov = 1
             tail = f"；{n_prov} 条按顺序降级" if n_prov > 1 else ""
             print(f" 模型   {chain}（temp {zy.AI_TEMPERATURE}，思考 {think}{tail}）")
-        print(f" 密钥   {mask_key(zy.AI_API_KEY)} ← {src}")
+        print(f" 密钥   {mask_key(first_key(zy))} ← {src}")
     else:
         print(" 模型   不调用 AI")
     print(f" 账号   {', '.join(names)}（{names_src}，仅用于验证分发差异）")
 
     # 没读到 key 就别静默跑兜底 —— 那样打出来的不是完整词表，容易被误当成「AI 就这水平」
-    if use_ai and not zy.AI_API_KEY:
+    if use_ai and not has_ai_key(zy):
         print()
         line("!")
         print(" 没读到 AI 配置：现在只能出热搜兜底词，不是完整词表。")
@@ -724,7 +753,7 @@ def main():
         if not chains and not solo:
             print(" （空：这个账号没分到词）")
 
-    if use_ai and zy.AI_API_KEY:
+    if use_ai and has_ai_key(zy):
         print(f"\n💡 想换模型比一比：加个 --compare（不带值就是 {COMPARE_DEFAULT}），"
               "同一批热榜、同一随机种子，两张词表并排看。")
 
@@ -735,7 +764,7 @@ def main():
             "date": time.strftime("%Y-%m-%d"),
             "at": int(time.time() * 1000),
             "config": {"per": per, "ratio": zy.HOTWORD_DIRECT_RATIO,
-                       "model": zy.AI_MODEL if use_ai and zy.AI_API_KEY else "",
+                       "model": zy.AI_MODEL if use_ai and has_ai_key(zy) else "",
                        "conf_from": src, "accounts": names},
             "meta": meta,
             "pool_sample": pool[:80],

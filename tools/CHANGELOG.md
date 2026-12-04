@@ -15,6 +15,45 @@
 
 ---
 
+## v1.2.17 · 2026-12-05（仅 zy.py + tools/hotwords_probe.py：platforms 平台分块 + 平台名称）
+
+> `tools/zy.py` 1.2.16 → **1.2.17**（6675 行 / `f8c88745`）；`tools/hotwords_probe.py` 1.0.14 → **1.0.15**（789 行 / `eb59e636`）。
+> 脚本本体 `microsoft-rewards.user.js` 没动，仍是 1.2.3。
+
+- **改了什么**：
+  1. `AI_CONFIG` 新增 **`platforms` 平台分块**写法（推荐给多平台场景）：
+     ```json
+     "platforms": [
+       {"name": "聚合站A", "base_url": "https://a.example.com/v1", "api_key": "sk-aaa",
+        "models": ["deepseek-chat", "deepseek-flash"]},
+       {"name": "DeepSeek官方", "base_url": "https://api.deepseek.com", "api_key": "sk-bbb",
+        "models": ["deepseek-chat"]}
+     ]
+     ```
+     一个元素一个平台，顺序即优先级；平台内模型从前往后试；key 失效时该平台每条都会
+     401，等于整站跳过，自动落到下一个平台。块内也可只写单个 `model`。
+  2. 每条配置支持 **`name` 平台名称**（别名 `platform` / `label` / `备注`），纯展示：
+     日志、诊断、预演头部显示「平台名·模型名」，如 `聚合站A·deepseek-chat`；
+     没配名字的跨平台条目仍用域名区分。顶层写一个 `name` 可作为平铺字符串项的默认名。
+  3. **老写法全部兼容**：平铺 `models`（1.2.16）、`model` 单串、什么都不配（单条）行为不变；
+     `platforms` 和 `models` 可以混写，platforms 在前。
+  4. 修了一处连锁问题：platforms 把 key 分散在各平台块里、顶层 `AI_API_KEY` 为空，
+     主流程会误判「未配置 AI_API_KEY」直接走兜底。现在改成整条链上找 key。
+- **为什么改**：1.2.16 的平铺 `models` 写跨平台要每条自带 base_url/api_key，配置重复、
+  一眼看不出哪家是哪家；用户实际用的是聚合平台 + 备用官方平台两级结构，需要平台名
+  在日志里直接可读。
+- **影响文件**：`tools/zy.py`（`_ai_provider_list` 重写、`_p_label`/`AI_MODEL_LABEL` 新增、
+  `_ai_one_provider`/`_ai_hotwords`/`_ai_diag_brief` 带 name、三处日志改用 label、
+  key 判定改链上查找）；`tools/hotwords_probe.py`（`has_ai_key`/`first_key` 新增，
+  `chain_desc` 显示平台名，4 处 key 判断改链上查找）；`tools/ai-config.example.json` 重写；
+  README 多模型章节更新。
+- **怎么验证**：
+  1. `python tools/hotwords_probe.py --cache 0` 头部应显示
+     `模型   平台名·模型 → 平台名·模型（…；N 条按顺序降级）`。
+  2. 故意把第一个平台的 key 改错，日志诊断应出现
+     `换过 N 个模型：聚合站A·xxx（HTTP 401 …）`，并自动落到第二个平台出词。
+  3. 没配 platforms/models 的老配置不受影响，日志显示和 1.2.16 一致。
+
 ## v1.2.16 · 2026-12-05（仅 zy.py + tools/hotwords_probe.py：AI_CONFIG 支持多模型/多平台按顺序降级）
 
 > `tools/zy.py` 1.2.15 → **1.2.16**（6617 行 / `49768aca`）；`tools/hotwords_probe.py` 1.0.13 → **1.0.14**（760 行 / `354a9bd3`）。

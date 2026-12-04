@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.2.3** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.16 | `__version__` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.17 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -272,9 +272,32 @@ python tools/hotwords_probe.py --model deepseek-flash          # 只换这一轮
 就跟普通模型一样快；关不掉就按 8192 token 一次给足。仍吐不出正文，说明这家服务商两条路都堵，
 换回 `deepseek-chat`。想彻底不要思考参数，把 `thinking` 设成 `on`。
 
-**多条模型 / 多个平台（v1.2.16 起）**：`AI_CONFIG` 里加一个 `models` 数组，就是一条**按顺序降级的链**。
-前一条出够了就不问后一条；出词不够（比如只要 48 条它只写 5 条）或者直接报错（402 余额、
-限流、模型名不存在），自动换下一条。每条只有 `model` 必填，`base_url` / `api_key` 不写就继承顶层。
+**多条模型 / 多个平台（v1.2.16 起，v1.2.17 加平台分块）**：按顺序降级的链——前一条出够了
+就不问后一条；出词不够（比如只要 48 条它只写 5 条）或者直接报错（402 余额、限流、模型名
+不存在、key 失效），自动换下一条。
+
+**写法一：聚合平台（一个 key 一个地址，只换模型名）**，最简单：
+
+```json
+{"api_key":"sk-聚合站","base_url":"https://你的聚合站/v1",
+ "models":["deepseek-chat","deepseek-flash"]}
+```
+
+**写法二：多个平台（key / 地址各不相同）**，用 `platforms` 数组，一个元素一个平台，
+顺序即优先级。平台内模型从前往后试；**key 失效时这个平台每条都会失败，等于整站跳过**，
+自动落到下一个平台。`name` 是平台名称（纯展示），日志里显示「平台名·模型名」：
+
+```json
+{"platforms":[
+  {"name":"聚合站A","base_url":"https://a.example.com/v1","api_key":"sk-aaa",
+   "models":["deepseek-chat","deepseek-flash"]},
+  {"name":"DeepSeek官方","base_url":"https://api.deepseek.com","api_key":"sk-bbb",
+   "models":["deepseek-chat"]}
+]}
+```
+
+**写法三：平铺 `models`（v1.2.16 的老写法，继续兼容）**：字符串继承顶层
+`base_url` / `api_key`，对象可自带换平台：
 
 ```json
 {"api_key":"sk-deepseek","model":"deepseek-chat",
@@ -287,11 +310,14 @@ python tools/hotwords_probe.py --model deepseek-flash          # 只换这一轮
 ```
 
 也接受一行写法 `"models": "deepseek-chat,deepseek-flash"`。同一个 `(base_url, model)` 重复会自动去重。
-**不配 `models` 就是单条**，行为和以前完全一样，不用改现有配置。
+`platforms` 和 `models` 可以混写（platforms 在前）；**都不配就是单条**，行为和以前完全一样。
+跨平台写对象时 `base_url` 和 `api_key` 是**逐字段继承**的——漏写哪个就从顶层拿哪个，
+跨平台请把两个都写全，漏了 key 会拿 A 家的 key 打 B 家的地址，报 401 还以为是 key 失效。
 
-判断最后走了哪条：日志里 `🤖 AI 生成 120 条 / 23 组链（qwen-max，…）` 写的是**实际用的那个**；
-全部失败时会多一句 `换过 N 个模型：deepseek-chat（HTTP 402 …）、…`，不用挨个试。
-预演头部会显示整条链：`模型 deepseek-chat@api.deepseek.com → qwen-max@dashscope… （2 条按顺序降级）`。
+判断最后走了哪条：日志里 `🤖 AI 生成 120 条 / 23 组链（聚合站A·deepseek-chat，…）` 写的是
+**实际用的那条**；全部失败时会多一句
+`换过 N 个模型：聚合站A·deepseek-chat（HTTP 402 …）、…`，不用挨个试。
+预演头部会显示整条链：`模型 聚合站A·deepseek-chat → DeepSeek官方·deepseek-chat（2 条按顺序降级）`。
 
 键名**不挑写法**：`api_key`、`API_KEY`、`apiKey`、`key`、`AI_API_KEY` 都等价；
 `model` 同理；`words_per_account` 也能写成 `wordsPerAccount` 或 `words`。大小写不敏感。
@@ -303,7 +329,8 @@ JSON 写坏（少引号等）不会让任务崩，会打一行 `⚠️ AI_CONFIG
 | `AI_CONFIG` | 空 | **整包配置（JSON）**，配了它其余都可省 |
 | `AI_API_KEY` | 空 | DeepSeek 官方 key；**不配则直接用热搜词** |
 | `AI_MODEL` | `deepseek-chat` | 模型名 |
-| `models` | 空 | **`AI_CONFIG` 里的字段**（不是环境变量）：数组，按顺序降级的模型/平台链，见上面示例 |
+| `models` | 空 | **`AI_CONFIG` 里的字段**（不是环境变量）：数组，按顺序降级的模型链，见上面示例 |
+| `platforms` | 空 | **`AI_CONFIG` 里的字段**（不是环境变量）：平台分块数组，每块 `name`/`base_url`/`api_key`/`models`，跨平台推荐用它 |
 | `AI_BASE_URL` | `https://api.deepseek.com` | 接口地址 |
 | `AI_WORDS_PER_ACCOUNT` | `60` | 每账号生成多少条（20–200） |
 | `AI_MAX_TOKENS` | `4000` | 单次输出上限；推理模型要往大调（最大 8192） |
