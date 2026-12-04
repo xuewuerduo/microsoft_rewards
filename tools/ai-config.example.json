@@ -2,6 +2,9 @@
   "api_key": "sk-在这里填你的DeepSeek密钥",
   "base_url": "https://api.deepseek.com",
   "model": "deepseek-chat",
+
+  "_models_说明": "要按顺序降级就加 models 数组（v1.2.16 起）。前一条出够了就不问后一条；出词不够或报错（key 失效 401/402、限流、模型名不存在）自动换下一条，可以跨平台。每条只需 model，base_url/api_key 不写就继承上面的。例：[\"deepseek-chat\", {\"model\":\"qwen-max\",\"base_url\":\"https://dashscope.aliyuncs.com/compatible-mode/v1\",\"api_key\":\"sk-qwen\"}]。不配就是单条。",
+
   "temperature": 0.95,
   "timeout": 60,
   "words_per_account": 60,

@@ -15,6 +15,38 @@
 
 ---
 
+## v1.2.16 · 2026-12-05（仅 zy.py + tools/hotwords_probe.py：AI_CONFIG 支持多模型/多平台按顺序降级）
+
+> `tools/zy.py` 1.2.15 → **1.2.16**（6617 行 / `49768aca`）；`tools/hotwords_probe.py` 1.0.13 → **1.0.14**（760 行 / `354a9bd3`）。
+> 脚本本体 `microsoft-rewards.user.js` 没动，仍是 1.2.3。
+
+- **改了什么**：`AI_CONFIG` 新增 `models` 数组，按顺序当**降级链**用。
+  ```json
+  "models": ["deepseek-chat",
+             {"model":"qwen-max","base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","api_key":"sk-qwen"}]
+  ```
+  每条只需 `model`，`base_url`/`api_key` 不写就继承顶层；也认 `"models": "a,b"` 一行写法；
+  同一 `(base_url, model)` 自动去重。**不配 `models` 就是单条**，老配置一个字不用改。
+
+- **切换时机**：某条出词数 ≥ 该号 AI 配额 → 就停，不问下一条（不白烧额度）；
+  出词不够或报错（402/限流/模型名不存在/超时）→ 直接换下一条；
+  全都没成 → 抛最后一个错误，词表走热搜兜底，和以前一样不影响签到。
+
+- **为什么改**：用户要「配多个模型按顺序试」，而且要能顺手加别的平台。
+  以前 `AI_MODEL` 只能是单个字符串，换平台还得连 `base_url`/`api_key` 一起改，
+  一份配置里装不下两家的凭据。
+
+- **改动细节**：`_ai_hotwords` 拆成 `_ai_one_provider`（单条出词+截断重试）和
+  `_ai_hotwords`（按链循环、选最优）；`_THINK_OFF_OK` 从全局布尔改成
+  `{base_url: bool}`，因为不同平台的 `thinking` 支持情况不一样，不能一个 400 就把全网关了。
+
+- **怎么验证**：
+  1. 日志 `🤖 AI 生成 N 条 / M 组链（qwen-max，…）` 括号里是**实际用上的那条**。
+  2. 把第一条的 key 改错，应该看到它自动换到第二条且正常出词；
+     全部改错则 `换过 2 个模型：deepseek-chat（HTTP 401 …）…`。
+  3. 预演头部：`模型 deepseek-chat@api.deepseek.com → qwen-max@dashscope…（2 条按顺序降级）`；
+     `--model qwen-max` 会自动带上该条配置里的地址和 key，不会打错平台。
+
 ## v1.2.15 · 2026-12-05（仅 zy.py + tools/hotwords_probe.py：AI 写出来的硬负面词也挡掉了）
 
 > `tools/zy.py` 1.2.14 → **1.2.15**（6513 行 / `0b8eb053`）；`tools/hotwords_probe.py` 1.0.12 → **1.0.13**（720 行 / `85d29a3d`）。

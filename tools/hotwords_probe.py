@@ -49,7 +49,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.13"
+PROBE_VERSION = "1.0.14"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -112,6 +112,40 @@ def mask_key(k):
     if len(k) <= 12:
         return k[:3] + "***"
     return f"{k[:6]}…{k[-4:]}"
+
+
+def use_only_model(zy, model, base_url=None, api_key=None):
+    """把这一轮的模型链收成一条（不动 AI_CONFIG / 面板配置）。
+    如果这个名字本来就在配置的链里，沿用它的 base_url / api_key（跨平台也不会打错地址）。
+    老引擎没有 AI_PROVIDERS，退回只改 AI_MODEL——那版请求用的就是它。"""
+    if hasattr(zy, "_ai_providers") and (not base_url or not api_key):
+        for p in zy._ai_providers():
+            if p["model"] == model:
+                base_url = base_url or p["base_url"]
+                api_key = api_key or p["api_key"]
+                break
+    zy.AI_MODEL = model
+    if hasattr(zy, "AI_PROVIDERS_OVERRIDE"):
+        zy.AI_PROVIDERS_OVERRIDE = [{
+            "model": model,
+            "base_url": (base_url or zy.AI_BASE_URL).rstrip("/"),
+            "api_key": api_key or zy.AI_API_KEY,
+        }]
+
+
+def chain_desc(zy):
+    """把配置好的一条或多条模型压成一行，跨平台时带上网址，方便一眼确认配对了。"""
+    try:
+        provs = zy._ai_providers() if hasattr(zy, "_ai_providers") else []
+    except Exception:
+        provs = []
+    if not provs:
+        return f"{zy.AI_MODEL} @ {zy.AI_BASE_URL}"
+    hosts = {p["base_url"] for p in provs}
+    if len(hosts) == 1:
+        return " → ".join(p["model"] for p in provs) + f" @ {provs[0]['base_url']}"
+    return " → ".join(f"{p['model']}@{p['base_url'].split('://')[-1].split('/')[0]}"
+                      for p in provs)
 
 
 def resolve_conf(a):
@@ -368,7 +402,7 @@ def _compare_run(a, zy, pool, clean, models, acc, per, seed):
 
     rows = []
     for m in models:
-        zy.AI_MODEL = m
+        use_only_model(zy, m)
         random.seed(seed)          # 每个模型都从同一个随机状态起步
         t0 = time.time()
         mapping, meta = zy._build_word_mapping([acc], per, pool=pool,
@@ -516,9 +550,10 @@ def main():
     n_direct = max(0, min(int(round(per * zy.HOTWORD_DIRECT_RATIO)), per - 10))
     use_ai = not a.no_ai
 
-    # 临时换模型：只动这一轮的 zy.AI_MODEL，面板 / 环境变量一个字不改
+    # 临时换模型：只截断这一轮的模型链，AI_CONFIG / 面板一个字不改。
+    # 注意不能只改 zy.AI_MODEL —— 请求用的是 AI_PROVIDERS 里那一条。
     if a.model and not a.compare:
-        zy.AI_MODEL = a.model
+        use_only_model(zy, a.model)
 
     # 参数问题在抓热榜之前就拦掉：抓一轮要打十几个接口，白等还可能撞 429
     if a.compare:
@@ -552,8 +587,13 @@ def main():
         if a.compare:
             print(f" 模型   对比 {a.compare} @ {zy.AI_BASE_URL}（思考 {think}）")
         else:
-            print(f" 模型   {zy.AI_MODEL} @ {zy.AI_BASE_URL}"
-                  f"（temp {zy.AI_TEMPERATURE}，思考 {think}）")
+            chain = chain_desc(zy)
+            try:
+                n_prov = len(zy._ai_providers())
+            except Exception:
+                n_prov = 1
+            tail = f"；{n_prov} 条按顺序降级" if n_prov > 1 else ""
+            print(f" 模型   {chain}（temp {zy.AI_TEMPERATURE}，思考 {think}{tail}）")
         print(f" 密钥   {mask_key(zy.AI_API_KEY)} ← {src}")
     else:
         print(" 模型   不调用 AI")

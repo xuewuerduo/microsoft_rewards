@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.15"
+__version__ = "1.2.16"
 
 import os
 import re
@@ -702,6 +702,62 @@ if AI_THINKING not in ("auto", "off", "on"):
 # （长尾垃圾多了会把模型带偏，实测 90 条比全量更稳）。想「不筛选全塞」就调到 180/320，
 # 池子本身就是全平台原始标题，只剔过下载站用语、长数字型号和超 32 字的长句。
 AI_FEED_N = _ai_get(_AI_CONF, "feed_n", "AI_FEED_N", "90", int, lo=20, hi=320)
+
+
+def _ai_provider_list(conf):
+    """把 AI_CONFIG 解析成「有序降级链」：前一条出够了就不问后一条。
+
+    三种写法都认（可以混着写）：
+      "models": ["deepseek-chat", "deepseek-flash"]          # 同平台换模型
+      "models": "deepseek-chat,deepseek-flash"               # 一行逗号分隔
+      "models": [{"model": "qwen-max",                         # 换平台
+                 "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                 "api_key": "sk-xxx"}]
+    每条只写 model 也行，base_url / api_key 缺省继承顶层。一条都不配就是单条。
+    同一个 (base_url, model) 连续重复会被去掉，避免白等一轮。
+    """
+    raw = conf.get("models")
+    if isinstance(raw, str):
+        items = [s.strip() for s in raw.split(",") if s.strip()]
+    elif isinstance(raw, list):
+        items = list(raw)
+    else:
+        items = []
+
+    out, seen = [], set()
+    for it in items:
+        if isinstance(it, str) and it.strip():
+            p = {"model": it.strip(), "base_url": AI_BASE_URL, "api_key": AI_API_KEY}
+        elif isinstance(it, dict):
+            d = {_ai_norm_key(k): v for k, v in it.items()}      # 容许 apiKey / baseUrl
+            model = str(d.get("model") or "").strip()
+            if not model:
+                continue
+            p = {"model": model,
+                 "base_url": str(d.get("base_url") or AI_BASE_URL).rstrip("/"),
+                 "api_key": str(d.get("api_key") or AI_API_KEY).strip()}
+        else:
+            continue
+        key = (p["base_url"], p["model"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    if not out:
+        out = [{"model": AI_MODEL, "base_url": AI_BASE_URL, "api_key": AI_API_KEY}]
+    return out
+
+
+AI_PROVIDERS = _ai_provider_list(_AI_CONF)
+# 预演 --model / --compare 用：临时把整条链替成一条，跑完不用还原配置
+AI_PROVIDERS_OVERRIDE = None
+
+
+def _ai_providers():
+    return AI_PROVIDERS_OVERRIDE or AI_PROVIDERS
+
+
+
 # 直采比例：每账号 per 条里，有多少条直接取「筛过的短实体热榜词」。
 # 实测：44 个榜单筛下来每天只剩 10~15 条能用的（书影音名为主），所以默认 0.2；
 #              调高到 0.3 只会让词池更偏影视书，并不会更「像人」。
@@ -1150,35 +1206,22 @@ def _parse_chains(text):
 # 名字里带这些的多半会先写一段思考（DeepSeek 的 flash / reasoner、通义 qwq、o 系列…）。
 # 只是「猜」：猜错了顶多多发一个空参数，服务商不认识就当没写。
 _REASONING_HINT = re.compile(r"(reason|think|\bflash\b|qwq|\br1\b|o[134](?:[-_]|$)|gpt-5)", re.I)
-_THINK_OFF_OK = None      # None 没试过 / True 服务商认 thinking 参数 / False 不认，以后别再带
+_THINK_OFF_OK = {}       # {base_url: True/False}：这家认不认 thinking 参数，试过就记住
 
 
 def _is_reasoning_model(name=""):
     return bool(_REASONING_HINT.search(str(name or "")))
 
 
-def _ai_hotwords(pool, want, diag=None):
-    """调 DeepSeek 生成搜索词，返回 (chains, usage)：chains 是 [[词,词,...], ...]，
-    每组 2–3 条，组内顺序有意义（第 1 条主题、后两条追问），脚本靠它做「联动搜索」。
-    失败由调用方兜底。只用标准库 urllib；非 200 直接抛 RuntimeError。
-
-    diag（可选 dict）：把「模型到底回了什么」带出来——HTTP 200 但解析出 0 条时，
-    光看「AI 只给了 0 条」什么也判断不了（是 content 空、被 max_tokens 截断，
-    还是格式不对全被过滤）。
-
-    推理模型（deepseek-flash 这类）会把预算全花在 thinking 上，正文一个字没写就
-    撞到上限。**reasoning_content 里的内容是思考过程，绝不能当词表用**——里面是
-    「额外4条短；中总28」这种自言自语。两条路一起走：
-      ① 请求里带 thinking=disabled（多数中转认，不认就 400，自动去掉重发）；
-      ② 关不掉就一次给足预算（直接按 retry_tokens 起步，别先撞墙再重试）。
-    """
-    sample = pool[:AI_FEED_N]   # 只喂前 N 条：省 token，也避免长尾垃圾把模型带偏
-    titles = "\n".join(f"{i}. {w}" for i, w in enumerate(sample, 1))
-    prompt = _AI_PROMPT.format(want=want, titles=titles)
+def _ai_one_provider(prov, prompt, want):
+    """对一条 provider 出一次词（含撞上限后的放大重试）。
+    返回 (chains, usage, info)，info 是给诊断用的现场记录。失败抛 RuntimeError。"""
+    model, base_url, api_key = prov["model"], prov["base_url"], prov["api_key"]
+    info = {"model": model, "base_url": base_url}
 
     def call(max_tokens, extra="", think_off=False):
         body = {
-            "model": AI_MODEL,
+            "model": model,
             "messages": [{"role": "user", "content": prompt + extra}],
             "temperature": AI_TEMPERATURE,
             "max_tokens": max_tokens,
@@ -1189,9 +1232,9 @@ def _ai_hotwords(pool, want, diag=None):
             # 不认识的服务商会忽略或 400，下面捕获后去掉参数重发一次。
             body["thinking"] = {"type": "disabled"}
         req = urllib.request.Request(
-            f"{AI_BASE_URL}/chat/completions",
+            f"{base_url}/chat/completions",
             data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Authorization": f"Bearer {AI_API_KEY}",
+            headers={"Authorization": f"Bearer {api_key}",
                      "Content-Type": "application/json"},
             method="POST",
         )
@@ -1201,30 +1244,29 @@ def _ai_hotwords(pool, want, diag=None):
         except urllib.error.HTTPError as e:
             detail = e.read()[:400].decode("utf-8", "ignore")
             if think_off and e.code in (400, 404, 422):
-                # 服务商不认 thinking 参数 → 去掉重发，并记住这条通道别再带
-                globals()["_THINK_OFF_OK"] = False
+                # 这家不认 thinking 参数 → 去掉重发，并记住这条通道以后别再带
+                _THINK_OFF_OK[base_url] = False
                 return call(max_tokens, extra, False)
-            if diag is not None:
-                diag.update({"model": AI_MODEL, "http": e.code, "detail": detail})
+            info.update({"http": e.code, "detail": detail[:400]})
             raise RuntimeError(f"HTTP {e.code} {detail[:160]}") from None
         data = json.loads(raw)
         choice = (data.get("choices") or [{}])[0] or {}
         msg = choice.get("message") or {}
         if think_off:
-            globals()["_THINK_OFF_OK"] = True
+            _THINK_OFF_OK[base_url] = True
         return ((msg.get("content") or "").strip(),
                 (msg.get("reasoning_content") or msg.get("reasoning") or "").strip(),
                 choice, data)
 
-    want_off = AI_THINKING == "off" or (AI_THINKING == "auto" and _is_reasoning_model(AI_MODEL))
-    if _THINK_OFF_OK is False:      # 之前吃过 400：这次别带了
+    want_off = AI_THINKING == "off" or (AI_THINKING == "auto" and _is_reasoning_model(model))
+    if _THINK_OFF_OK.get(base_url) is False:      # 之前吃过 400：这次别带了
         want_off = False
 
     # 中文输出留足预算：48 条词约 20 行 × 25~30 字。
     # 关不掉思考的推理模型直接按 retry_tokens 起步——先给 4000 撞一次墙再重试，
     # 等于白等一整轮（一次思考十几秒）。
     first_max = max(AI_MAX_TOKENS, want * 26)
-    if _is_reasoning_model(AI_MODEL) and not want_off:
+    if _is_reasoning_model(model) and not want_off:
         first_max = max(first_max, AI_RETRY_TOKENS)
     text, think, choice, data = call(first_max, think_off=want_off)
     usage = data.get("usage") or {}
@@ -1255,23 +1297,73 @@ def _ai_hotwords(pool, want, diag=None):
         except Exception:
             pass          # 重试失败就用手上这份，调用方还有热搜兜底
 
+    info.update({
+        "http": 200,
+        "finish": choice.get("finish_reason"),
+        "first_finish": first_finish,
+        "retried": retried,
+        "max_tokens": used_max,
+        "think_off": used_off,
+        "content_len": len(text),
+        "think_len": len(think),
+        "think_head": think[:120],
+        "head": text[:240],
+        "words": sum(len(c) for c in chains),
+        "chains": len(chains),
+    })
+    return chains, usage, info
+
+
+def _ai_hotwords(pool, want, diag=None, need=0):
+    """按 AI_CONFIG.models 的顺序逐条试，谁先出够词就用谁；都不够就用词最多的那份。
+
+    返回 (chains, usage)：chains 是 [[词,词,...], ...]，每组 2–3 条，组内顺序有意义
+    （第 1 条主题、后两条追问），脚本靠它做「联动搜索」。失败由调用方兜底。
+
+    need：真正需要的条数（= 每号 AI 配额）。到了就停，不浪费后面模型的额度；没给就按 want 算。
+
+    推理模型（deepseek-flash 这类）会把预算全花在 thinking 上，正文一个字没写就撞上限。
+    **reasoning_content 里的内容是思考过程，绝不能当词表用**——里面是「额外4条短；中总28」
+    这种自言自语。两条路一起走：① 请求带 thinking=disabled（不认就 400，自动去掉重发）；
+    ② 关不掉就一次给足预算（直接按 retry_tokens 起步，别先撞墙再重试）。
+    """
+    provs = _ai_providers()
+    sample = pool[:AI_FEED_N]   # 只喂前 N 条：省 token，也避免长尾垃圾把模型带偏
+    titles = "\n".join(f"{i}. {w}" for i, w in enumerate(sample, 1))
+    prompt = _AI_PROMPT.format(want=want, titles=titles)
+    goal = need if need > 0 else want
+
+    best, tries, last_err = None, [], None
+    for prov in provs:
+        try:
+            chains, usage, info = _ai_one_provider(prov, prompt, want)
+        except Exception as e:
+            last_err = e
+            tries.append({"model": prov["model"], "base_url": prov["base_url"],
+                          "words": 0, "err": str(e)[:120]})
+            continue
+        got = sum(len(c) for c in chains)
+        tries.append({"model": prov["model"], "base_url": prov["base_url"],
+                      "words": got, "err": ""})
+        if best is None or got > best[0]:
+            best = (got, chains, usage, info)
+        if got >= goal:
+            break
+
     if diag is not None:
-        diag.update({
-            "model": AI_MODEL,
-            "http": 200,
-            "finish": choice.get("finish_reason"),
-            "first_finish": first_finish,
-            "retried": retried,
-            "max_tokens": used_max,
-            "think_off": used_off,
-            "content_len": len(text),
-            "think_len": len(think),
-            "think_head": think[:120],
-            "chains": len(chains),
-            "words": sum(len(c) for c in chains),
-            "head": text[:240],
-            "raw_head": "" if text else "(content 为空)",
-        })
+        diag["tried"] = tries
+    if best is None:
+        # 一条都没成：把最后一个错误抛出去，调用方的 except 会写成 meta["error"]。
+        # 同时把「每条分别怎么挂的」留在 diag 里，否则只看到最后一条的错误。
+        if diag is not None and tries:
+            diag["model"] = tries[-1]["model"]
+            diag["base_url"] = tries[-1]["base_url"]
+            diag["detail"] = tries[-1]["err"]
+        raise last_err or RuntimeError("所有模型都没返回内容")
+
+    _, chains, usage, info = best
+    if diag is not None:
+        diag.update(info)
     return chains, usage
 
 
@@ -1286,6 +1378,18 @@ def _ai_diag_brief(diag):
         parts.append(f"HTTP {diag['http']}")
     if diag.get("model"):
         parts.append(f"model={diag['model']}")
+    tried = diag.get("tried") or []
+    if len(tried) > 1:
+        # 多模型降级链：说清前面几条为什么没用，否则只看最后一条会以为是配置写错
+        fail = []
+        cur_host = str(diag.get("base_url") or "").split("://")[-1].split("/")[0]
+        for t in tried[:-1]:
+            why = t["err"][:40] if t["err"] else f"{t['words']} 条不够"
+            host = str(t.get("base_url") or "").split("://")[-1].split("/")[0]
+            # 跨平台时同名模型看不出差别（两个平台都叫 deepseek-chat），带上域名才分得清
+            name = t["model"] if (not host or host == cur_host) else f"{t['model']}@{host}"
+            fail.append(f"{name}（{why}）")
+        parts.append(f"换过 {len(tried) - 1} 个模型：" + "、".join(fail))
     if diag.get("think_off"):
         parts.append("已关思考")
     if diag.get("finish"):
@@ -1468,7 +1572,7 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
         diag = {}
         meta["ai_diag"] = diag
         try:
-            chains, usage = _ai_hotwords(pool, want, diag)
+            chains, usage = _ai_hotwords(pool, want, diag, need=n_ai)
             # 模型不一定守规则 6（会写「提前退保 谣言」「云旗 郝熠然 起诉 红秀」）。
             # 整组丢而不是只删那个词：链首被挡掉后，剩下的追问会变成「红秀 怎么了」
             # 这种没头没尾的孤立词，比不写还怪。

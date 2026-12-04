@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.2.3** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.15 | `__version__` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.16 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -272,6 +272,27 @@ python tools/hotwords_probe.py --model deepseek-flash          # 只换这一轮
 就跟普通模型一样快；关不掉就按 8192 token 一次给足。仍吐不出正文，说明这家服务商两条路都堵，
 换回 `deepseek-chat`。想彻底不要思考参数，把 `thinking` 设成 `on`。
 
+**多条模型 / 多个平台（v1.2.16 起）**：`AI_CONFIG` 里加一个 `models` 数组，就是一条**按顺序降级的链**。
+前一条出够了就不问后一条；出词不够（比如只要 48 条它只写 5 条）或者直接报错（402 余额、
+限流、模型名不存在），自动换下一条。每条只有 `model` 必填，`base_url` / `api_key` 不写就继承顶层。
+
+```json
+{"api_key":"sk-deepseek","model":"deepseek-chat",
+ "models":[
+   "deepseek-chat",
+   {"model":"deepseek-flash"},
+   {"model":"qwen-max","base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1","api_key":"sk-qwen"},
+   {"model":"glm-4-plus","base_url":"https://open.bigmodel.cn/api/paas/v4","api_key":"sk-zhipu"}
+ ]}
+```
+
+也接受一行写法 `"models": "deepseek-chat,deepseek-flash"`。同一个 `(base_url, model)` 重复会自动去重。
+**不配 `models` 就是单条**，行为和以前完全一样，不用改现有配置。
+
+判断最后走了哪条：日志里 `🤖 AI 生成 120 条 / 23 组链（qwen-max，…）` 写的是**实际用的那个**；
+全部失败时会多一句 `换过 N 个模型：deepseek-chat（HTTP 402 …）、…`，不用挨个试。
+预演头部会显示整条链：`模型 deepseek-chat@api.deepseek.com → qwen-max@dashscope… （2 条按顺序降级）`。
+
 键名**不挑写法**：`api_key`、`API_KEY`、`apiKey`、`key`、`AI_API_KEY` 都等价；
 `model` 同理；`words_per_account` 也能写成 `wordsPerAccount` 或 `words`。大小写不敏感。
 JSON 写坏（少引号等）不会让任务崩，会打一行 `⚠️ AI_CONFIG 不是合法 JSON` 后回落单项变量。
@@ -282,6 +303,7 @@ JSON 写坏（少引号等）不会让任务崩，会打一行 `⚠️ AI_CONFIG
 | `AI_CONFIG` | 空 | **整包配置（JSON）**，配了它其余都可省 |
 | `AI_API_KEY` | 空 | DeepSeek 官方 key；**不配则直接用热搜词** |
 | `AI_MODEL` | `deepseek-chat` | 模型名 |
+| `models` | 空 | **`AI_CONFIG` 里的字段**（不是环境变量）：数组，按顺序降级的模型/平台链，见上面示例 |
 | `AI_BASE_URL` | `https://api.deepseek.com` | 接口地址 |
 | `AI_WORDS_PER_ACCOUNT` | `60` | 每账号生成多少条（20–200） |
 | `AI_MAX_TOKENS` | `4000` | 单次输出上限；推理模型要往大调（最大 8192） |
