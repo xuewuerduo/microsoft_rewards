@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.5"
+__version__ = "1.2.6"
 
 import os
 import re
@@ -208,6 +208,7 @@ import struct
 import base64
 import threading
 import concurrent.futures
+import urllib.error
 import urllib.request
 import http.server
 import subprocess
@@ -539,6 +540,11 @@ HOTBOARD_PLATFORMS = [
     "csdn", "nodeseek", "hellogithub", "lol", "genshin", "honkai", "starrail",
     "weread", "weatheralarm", "earthquake", "history"
 ]
+# 抓取节流：uapis.cn 按出口 IP 计数，以前 12 并发把 44 个请求一次打过去，
+# 实测必撞 429「请求过于频繁」，之后十几分钟内一个平台都不返回。
+# 现在只抓 16 个（白名单平台优先），3 并发 + 随机间隔，总量降一个数量级。
+HOTBOARD_MAX_PLATFORMS = max(6, min(44, int(os.getenv("HOTBOARD_MAX_PLATFORMS", "16") or 16)))
+HOTBOARD_WORKERS = max(1, min(8, int(os.getenv("HOTBOARD_WORKERS", "3") or 3)))
 HOTBOARD_CLEAN_PATTERN = re.compile(r'[^\u4e00-\u9fa5a-zA-Z0-9]')
 # 「实体词」平台：实测 44 个榜单，绝大多数标题都是长句/水贴（「XX官方回应XX」
 # 「临时超短趋势楼交流贴」），能直接当搜索词的只有书影音类——标题本身就是片名/书名。
@@ -701,8 +707,39 @@ def _word_ok(w: str) -> bool:
     return True
 
 
+def _pool_cache_path():
+    return os.path.join(HOTWORDS_DIR, "pool.json")
+
+
+def _write_pool_cache(pool, clean):
+    """把这次抓到的词池存一份：接口限流时不至于当天没词可用。
+    只存原始词，不含账号信息；覆盖写，永远保留最近一次成功的。"""
+    try:
+        Path(HOTWORDS_DIR).mkdir(parents=True, exist_ok=True)
+        with open(_pool_cache_path(), "w", encoding="utf-8") as f:
+            json.dump({"date": time.strftime("%Y-%m-%d"), "at": int(time.time() * 1000),
+                       "pool": pool, "clean": clean}, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _read_pool_cache(max_days=2):
+    """读最近一次成功的词池。超过 max_days 天就作废：热榜词放太久，跟当天也没关系了。"""
+    try:
+        with open(_pool_cache_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+        day = str(d.get("date") or "")
+        if day:
+            age = (datetime.now().date() - datetime.strptime(day, "%Y-%m-%d").date()).days
+            if age > max_days:
+                return [], [], day
+        return list(d.get("pool") or []), list(d.get("clean") or []), day
+    except Exception:
+        return [], [], ""
+
+
 def _fetch_hot_pool():
-    """并发抓各平台热榜 → 去标点 → 剔站点用语 → 按前 6 字去重（同话题多标题只留一条）。
+    """抓各平台热榜 → 去标点 → 剔站点用语 → 按前 6 字去重（同话题多标题只留一条）。
     只用标准库 urllib（不依赖 requests，容器/本机都能跑）；全挂返回 ([], [])，不抛错。
 
     返回 (pool, clean_pool)：
@@ -710,28 +747,50 @@ def _fetch_hot_pool():
       clean_pool 只来自 HOTBOARD_CLEAN_PLATFORMS 的词，给「直采」用（实体词优先）"""
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
+    errs = {}
+    stop = threading.Event()     # 一旦撞 429 就停手：这是 IP 级限流，接着打只会更久
 
     def one(platform):
+        if stop.is_set():
+            return platform, [], "skipped"
+        # 节流放在 worker 里：3 个线程各自隔 0.5~1.1s 才发一个请求，折算约 3 个/秒。
+        # 热榜不需要毫秒级新鲜度，慢十来秒换「不撞 429」值得。
+        time.sleep(random.uniform(0.5, 1.1))
         try:
             req = urllib.request.Request(f"{HOTBOARD_API}?type={platform}", headers=headers)
             with urllib.request.urlopen(req, timeout=8) as r:
                 data = json.loads(r.read().decode("utf-8", "ignore"))
             lst = data.get("list", [])
             if not isinstance(lst, list):
-                return platform, []
-            return platform, [HOTBOARD_CLEAN_PATTERN.sub("", str(it.get("title", ""))) for it in lst]
-        except Exception:
-            return platform, []
+                return platform, [], "bad-payload"
+            words = [HOTBOARD_CLEAN_PATTERN.sub("", str(it.get("title", "")))
+                     for it in lst if isinstance(it, dict)]
+            return platform, words, ""
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                stop.set()           # 别重试、别打剩下的平台
+            return platform, [], f"HTTP {e.code}"
+        except Exception as e:
+            return platform, [], type(e).__name__
 
-    plats = list(HOTBOARD_PLATFORMS)
-    random.shuffle(plats)
-    tagged, ok = [], 0
+    # 白名单平台（豆瓣电影/微信读书/HelloGitHub）是直采唯一的来源，必须排在最前、
+    # 不能被随机打散后截断；其余平台随机取，凑满 HOTBOARD_MAX_PLATFORMS。
+    clean_first = [p for p in HOTBOARD_PLATFORMS if p in HOTBOARD_CLEAN_PLATFORMS]
+    others = [p for p in HOTBOARD_PLATFORMS if p not in HOTBOARD_CLEAN_PLATFORMS]
+    random.shuffle(others)
+    plats = clean_first + others[: max(0, HOTBOARD_MAX_PLATFORMS - len(clean_first))]
+
+    tagged, ok, skipped = [], 0, 0
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-            for platform, res in ex.map(one, plats):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=HOTBOARD_WORKERS) as ex:
+            for platform, res, err in ex.map(one, plats):
                 if res:
                     ok += 1
                     tagged.extend((w, platform in HOTBOARD_CLEAN_PLATFORMS) for w in res)
+                elif err == "skipped":
+                    skipped += 1
+                elif err:
+                    errs[err] = errs.get(err, 0) + 1
     except Exception as e:
         logger.warning(f"⚠️ 抓热搜异常：{e}")
 
@@ -749,8 +808,30 @@ def _fetch_hot_pool():
             clean.append(w)
     random.shuffle(pool)
     random.shuffle(clean)
-    logger.info(f"🔥 热搜池：{ok}/{len(plats)} 个平台有返回 → 清洗去重后 {len(pool)} 条"
-                f"（其中实体词平台 {len(clean)} 条可用于直采）")
+
+    tail = f" → 清洗去重后 {len(pool)} 条（其中实体词平台 {len(clean)} 条可用于直采）"
+    if skipped:
+        tail += f"；撞 429 后跳过 {skipped} 个"
+    if errs:
+        detail = "、".join(f"{k}×{v}" for k, v in sorted(errs.items(), key=lambda kv: -kv[1]))
+        logger.info(f"🔥 热搜池：{ok}/{len(plats)} 个平台有返回（未返回：{detail}）{tail}")
+    else:
+        logger.info(f"🔥 热搜池：{ok}/{len(plats)} 个平台有返回{tail}")
+
+    if pool:
+        _write_pool_cache(pool, clean)
+    else:
+        c_pool, c_clean, c_day = _read_pool_cache()
+        if c_pool:
+            logger.warning(f"   ↳ 本次一个平台都没返回，改用 {c_day} 抓到的词池"
+                           f"（{len(c_pool)} 条）：热点不新，但搜索有结果")
+            if "HTTP 429" in errs:
+                logger.warning("   ↳ 热榜接口按出口 IP 限流（429），冷却时间不定；"
+                               "预演/调试别连着跑")
+            return c_pool[:HOTWORDS_MAX_POOL], c_clean[:HOTWORDS_MAX_POOL]
+        if "HTTP 429" in errs:
+            logger.warning("   ↳ 热榜接口限流（HTTP 429）：请求过于频繁，等十几分钟再试；"
+                           "容器和本机共用出口 IP，反复跑预演也会撞上")
     return pool[:HOTWORDS_MAX_POOL], clean[:HOTWORDS_MAX_POOL]
 
 

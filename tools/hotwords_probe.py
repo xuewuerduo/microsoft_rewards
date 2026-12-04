@@ -32,9 +32,12 @@ import argparse
 import json
 import os
 import random
+import socket
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 try:
@@ -74,6 +77,7 @@ def parse_args():
     ap.add_argument("--cache", type=int, default=30,
                     help="复用多少分钟内抓过的词池（默认 30；0=每次都重抓）")
     ap.add_argument("--refresh", action="store_true", help="强制重新抓热榜（忽略缓存）")
+    ap.add_argument("--diag", action="store_true", help="只做连通性诊断（热榜接口 / AI），不生成词")
     ap.add_argument("-v", "--verbose", action="store_true", help="连 zy.py 的内部日志一起打印")
     return ap.parse_args()
 
@@ -178,6 +182,62 @@ def load_zy():
         "   预演脚本复用面板那份逻辑，请把它和面板脚本放同一目录再跑。")
 
 
+def diagnose(zy):
+    """池子空了才最需要它：到底是 DNS、代理、证书，还是接口 429。
+    只连端口 / 读状态码，不调用 AI（不花 token）。"""
+    from urllib.parse import urlparse
+
+    print("\n🔍 连通性诊断")
+    host = "uapis.cn"
+    try:
+        addrs = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+        print(f"  DNS    {host} → {addrs[0][4][0]}（{len(addrs)} 条记录）")
+    except Exception as e:
+        print(f"  DNS    ✗ {type(e).__name__}: {e} → 容器出不了网或 DNS 没配")
+
+    prox = {k: os.getenv(k) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+                                      "no_proxy", "NO_PROXY") if os.getenv(k)}
+    print(f"  代理   {prox if prox else '未设置'}")
+
+    codes = []
+    for plat in ("douban-movie", "ithome", "weibo"):
+        t0 = time.time()
+        try:
+            req = urllib.request.Request(
+                f"{zy.HOTBOARD_API}?type={plat}",
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = r.read()
+            print(f"  {plat:<13} HTTP {r.status} {len(body)}B {time.time() - t0:.1f}s")
+            print(f"                {body[:120].decode('utf-8', 'ignore')}")
+        except urllib.error.HTTPError as e:
+            codes.append(e.code)
+            msg = e.read()[:160].decode("utf-8", "ignore")
+            print(f"  {plat:<13} HTTP {e.code} {e.reason}（{msg}）")
+        except Exception as e:
+            print(f"  {plat:<13} ✗ {type(e).__name__}: {e}")
+
+    if zy.AI_API_KEY:
+        try:
+            u = urlparse(zy.AI_BASE_URL)
+            port = u.port or (443 if u.scheme == "https" else 80)
+            s = socket.create_connection((u.hostname, port), timeout=5)
+            s.close()
+            print(f"  AI     {u.hostname}:{port} 可连（{zy.AI_MODEL}）")
+        except Exception as e:
+            print(f"  AI     ✗ {type(e).__name__}: {e}")
+    else:
+        print("  AI     未配置密钥，跳过")
+
+    if 429 in codes:
+        print("\n  429 = 接口按出口 IP 计数，不是网络坏了。")
+        print("  容器、本机、面板调试共用同一个出口，反复跑预演会持续踩线；")
+        print("  正式任务每天只抓一次，正常不会撞。等十几分钟再跑即可。")
+    elif codes and all(c == 403 for c in codes):
+        print("\n  403 多半是云厂商 WAF/地区限制，换出口或加代理再试。")
+
+
 def load_pool(minutes, refresh, zy):
     """抓词池，带分钟级缓存：调比例/账号时不用重复打接口（uapis 会 429 限流）。"""
     if minutes > 0 and not refresh and CACHE.exists():
@@ -220,6 +280,17 @@ def account_names(a):
 def main():
     a = parse_args()
 
+    # 预演不改动容器里的词表文件；但 zy 的词池缓存要落盘（接口挂了靠它兜底），
+    # 本机跑时指到临时目录，容器里沿用 /app/data/hotwords
+    if not os.environ.get("HOTWORDS_DIR"):
+        if os.name != "posix":
+            os.environ["HOTWORDS_DIR"] = str(Path(tempfile.gettempdir()) / "wrjf-hotwords")
+        else:
+            try:
+                Path("/app/data/hotwords").mkdir(parents=True, exist_ok=True)
+            except Exception:
+                os.environ["HOTWORDS_DIR"] = str(Path(tempfile.gettempdir()) / "wrjf-hotwords")
+
     src, raw = resolve_conf(a)
 
     # 环境变量必须在 import zy 之前落好（zy 在模块级读配置）
@@ -240,7 +311,15 @@ def main():
     if missing:
         die(f"加载到的面板脚本太旧（{engine} v{getattr(zy, '__version__', '未知')}，"
             f"缺 {', '.join(missing)}）。\n"
-            "   先把面板里的 启动浏览器_朱雀.py 换成与 tools/zy.py 同一个版本（1.2.5）再跑。")
+            "   先把面板里的 启动浏览器_朱雀.py 换成与 tools/zy.py 同一个版本（1.2.6）再跑。")
+
+    if a.diag:
+        print()
+        line("═")
+        print(f" 连通性诊断（不生成词） · {time.strftime('%Y-%m-%d %H:%M:%S')}")
+        line("═")
+        diagnose(zy)
+        return 0
 
     if a.seed >= 0:
         random.seed(a.seed)
@@ -283,6 +362,8 @@ def main():
     pool, clean = load_pool(a.cache, a.refresh, zy)
     cand = zy._pick_direct(clean, pool, 800) if pool else []
     print(f"\n🔥 热榜   {len(pool)} 条可用；其中实体词平台 {len(clean)} 条")
+    if not pool:
+        diagnose(zy)
     print(f"📌 直采   {len(cand)} 条通过筛选（2~{zy.HOTWORD_DIRECT_MAXLEN} 字 / 无媒体腔 / 同话题只留一条）")
     if cand:
         print("        ", " · ".join(cand[:24]) + (" …" if len(cand) > 24 else ""))
