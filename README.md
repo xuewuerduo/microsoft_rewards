@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.2.1** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.0 | `__version__` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.1 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -123,14 +123,27 @@
 
 启动前抓热榜 → 交给 DeepSeek 改写成人话 → **每账号一个词文件**。AI 不可用时自动退回热搜原词，签到不受影响。
 
+**最省事的配法：只配一个 `AI_CONFIG`**，把下面这些全塞进一段 JSON。单项变量仍然有效，
+但两处都配且值不同时**以 `AI_CONFIG` 为准**（日志会打一行冲突提示）。
+
+```json
+{"api_key":"sk-xxx","base_url":"https://api.deepseek.com","model":"deepseek-chat",
+ "temperature":0.95,"timeout":60,"words_per_account":60,"enable":true}
+```
+
+键名两种写法都认：`model` 或 `AI_MODEL`、`api_key` 或 `AI_API_KEY`，大小写不敏感。
+JSON 写坏（少引号等）不会让任务崩，会打一行 `⚠️ AI_CONFIG 不是合法 JSON` 后回落单项变量。
+示例文件：`tools/ai-config.example.json`。
+
 | 变量 | 默认 | 说明 |
 |---|---|---|
+| `AI_CONFIG` | 空 | **整包配置（JSON）**，配了它其余都可省 |
 | `AI_API_KEY` | 空 | DeepSeek 官方 key；**不配则直接用热搜词** |
 | `AI_MODEL` | `deepseek-chat` | 模型名 |
 | `AI_BASE_URL` | `https://api.deepseek.com` | 接口地址 |
-| `AI_WORDS_PER_ACCOUNT` | `60` | 每账号生成多少条 |
-| `AI_TEMPERATURE` | `0.95` | 温度，低了词会死板 |
-| `AI_TIMEOUT` | `60` | 生成上百条要十几秒，别设太短 |
+| `AI_WORDS_PER_ACCOUNT` | `60` | 每账号生成多少条（20–200） |
+| `AI_TEMPERATURE` | `0.95` | 温度，低了词会死板（0–2） |
+| `AI_TIMEOUT` | `60` | 生成上百条要十几秒，别设太短（≥10） |
 | `AI_HOTWORDS_ENABLE` | `1` | `0` = 整套关掉，脚本走自己的 uapis 链路 |
 | `HOTWORDS_REUSE_DAY` | `1` | 当天生成过就复用，不重复烧 token |
 | `HOTWORDS_DIR` | `/app/data/hotwords` | 词文件目录（`<账号>.json` + `state.json`） |

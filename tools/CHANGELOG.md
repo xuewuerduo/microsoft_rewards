@@ -15,6 +15,41 @@
 
 ---
 
+## v1.2.1 · 2026-12-04（仅 zy.py：AI 配置合并成一个 `AI_CONFIG` 变量）
+
+> 与同日的「脚本本体 v1.2.1」是两次无关发布，只是版本号撞了。认版本带文件名。
+
+- **改了什么**：新增环境变量 `AI_CONFIG`，把 AI 那七项配置塞进一段 JSON，面板里只填一个变量即可。
+
+  ```json
+  {"api_key":"sk-xxx","base_url":"https://api.deepseek.com","model":"deepseek-chat",
+   "temperature":0.95,"timeout":60,"words_per_account":60,"enable":true}
+  ```
+
+  - 键名两种写法都认：`model` / `AI_MODEL`、`api_key` / `AI_API_KEY`，大小写不敏感；
+  - 取值优先级：**`AI_CONFIG` > 单项环境变量 > 内置默认**。两处都配且值不同，日志打一行
+    `⚠️ AI_MODEL=… 与 AI_CONFIG.model=… 冲突，以 AI_CONFIG 为准`，不让它变成「改了没生效」的黑洞；
+  - JSON 写坏（少引号、写成单引号）不会让任务崩：打 `⚠️ AI_CONFIG 不是合法 JSON（…），已忽略`
+    后回落单项变量；
+  - 数值越界自动夹紧（`temperature` 夹到 0–2、`timeout` ≥10、`words_per_account` 20–200），
+    不再因为填了 `9999` 直接抛异常。
+- **为什么改**：面板里要填 6–7 个变量，漏一个就看不出效果（比如 key 配了但 `AI_HOTWORDS_ENABLE=0`），
+  排查成本高。收成一个 JSON 之后，配置本身就是可复制、可贴群里的一段文本。
+- **影响文件**：`tools/zy.py` **5659 行 / `8ddef8fa`**（1.2.0 → 1.2.1）；
+  新增 `tools/ai-config.example.json`（示例，不含真实 key）；
+  脚本本体未动，仍 **11722 行 / `05075be6`**。
+- **怎么验证**：启动日志里新增两行（有 key 时）——
+
+  ```
+  每日搜索词 = deepseek-chat · 每账号 60 条（失败/额度不足自动退回热搜词）
+    · 配置来源：AI_CONFIG 整包   接口 https://api.deepseek.com   temperature=0.95   timeout=60s   key=sk-ab…7890
+  ```
+
+  `配置来源` 写 `AI_CONFIG 整包` 说明整包生效；写 `单项环境变量` 说明 JSON 没解析成功或没配。
+  key 只显示前后各几位，方便核对「配的是不是那一把」而不泄露。
+
+---
+
 ## v1.2.1 · 2026-12-04（脚本本体：优先使用 zy.py 按账号下发的当日搜索词）
 
 > 与同日的 `zy.py v1.2.0` 配套。**只改词源，不碰签到/搜索上报/预算/唤醒**。

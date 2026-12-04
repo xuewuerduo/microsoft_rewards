@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 import os
 import re
@@ -546,13 +546,65 @@ HOTBOARD_CLEAN_PATTERN = re.compile(r'[^\u4e00-\u9fa5a-zA-Z0-9]')
 #       ② 交给 AI 做「挑 + 改」：剔梗词/灾难新闻、压长短标题、按话题链拼追问
 #       ③ AI 失败/没额度/超时 → 直接拿清洗后的热搜词兜底，签到不受影响
 # 多账号：各账号的词允许重叠，但集合不能完全相同（避免两号搜出同一批词）。
-AI_HOTWORDS_ENABLE = os.getenv("AI_HOTWORDS_ENABLE", "1").strip().lower() not in ("0", "false", "no", "off")
-AI_API_KEY = os.getenv("AI_API_KEY", "").strip()          # DeepSeek 官方 key（面板环境变量注入）
-AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.deepseek.com").rstrip("/")
-AI_MODEL = os.getenv("AI_MODEL", "deepseek-chat")
-AI_TIMEOUT = max(10, int(os.getenv("AI_TIMEOUT", "60") or 60))   # 生成上百条要十几秒，别设太短
-AI_TEMPERATURE = float(os.getenv("AI_TEMPERATURE", "0.95") or 0.95)
-AI_WORDS_PER_ACCOUNT = max(20, min(200, int(os.getenv("AI_WORDS_PER_ACCOUNT", "60") or 60)))
+def _ai_conf():
+    """AI 配置整包：面板里只配一个环境变量 AI_CONFIG（JSON），省得填七八个。
+    键名两种写法都认：model / AI_MODEL、api_key / AI_API_KEY 均可，大小写不敏感。"""
+    raw = (os.getenv("AI_CONFIG") or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception as e:
+        logger.warning(f"⚠️ AI_CONFIG 不是合法 JSON（{e}），已忽略，改用单项环境变量")
+        return {}
+    if not isinstance(data, dict):
+        logger.warning("⚠️ AI_CONFIG 必须是一个 JSON 对象，已忽略")
+        return {}
+    conf = {}
+    for k, v in data.items():
+        key = str(k).strip().lower()
+        if key.startswith("ai_"):
+            key = key[3:]
+        conf[key] = v
+    return conf
+
+
+def _ai_get(conf, key, env, default, cast=str, lo=None, hi=None):
+    """取值优先级：AI_CONFIG > 单项环境变量 > 内置默认。
+    两处都配了且不一致时打一行提示，避免「改了没生效」这种排查黑洞。"""
+    v_conf, v_env = conf.get(key), os.getenv(env)
+    if v_conf is not None and str(v_conf).strip() != "":
+        if v_env is not None and str(v_env).strip() and str(v_env).strip() != str(v_conf).strip():
+            logger.warning(f"⚠️ {env}={v_env} 与 AI_CONFIG.{key}={v_conf} 冲突，以 AI_CONFIG 为准")
+        raw = v_conf
+    elif v_env is not None and str(v_env).strip() != "":
+        raw = v_env
+    else:
+        raw = default
+    try:
+        if cast is bool:
+            val = str(raw).strip().lower() not in ("0", "false", "no", "off", "n")
+        else:
+            val = cast(raw)
+    except (TypeError, ValueError):
+        logger.warning(f"⚠️ {env}={raw!r} 不是合法值，改用默认 {default!r}")
+        val = str(default).strip().lower() not in ("0", "false", "no", "off", "n") if cast is bool else cast(default)
+    if lo is not None and val < lo:
+        val = lo
+    if hi is not None and val > hi:
+        val = hi
+    return val
+
+
+_AI_CONF = _ai_conf()
+AI_CONFIG_USED = bool(_AI_CONF)
+AI_HOTWORDS_ENABLE = _ai_get(_AI_CONF, "enable", "AI_HOTWORDS_ENABLE", "1", bool)
+AI_API_KEY = str(_ai_get(_AI_CONF, "api_key", "AI_API_KEY", "")).strip()   # key 可放 JSON 里，也可单配
+AI_BASE_URL = str(_ai_get(_AI_CONF, "base_url", "AI_BASE_URL", "https://api.deepseek.com")).strip().rstrip("/")
+AI_MODEL = str(_ai_get(_AI_CONF, "model", "AI_MODEL", "deepseek-chat")).strip()
+AI_TIMEOUT = _ai_get(_AI_CONF, "timeout", "AI_TIMEOUT", "60", int, lo=10)   # 生成上百条要十几秒，别设太短
+AI_TEMPERATURE = _ai_get(_AI_CONF, "temperature", "AI_TEMPERATURE", "0.95", float, lo=0.0, hi=2.0)
+AI_WORDS_PER_ACCOUNT = _ai_get(_AI_CONF, "words_per_account", "AI_WORDS_PER_ACCOUNT", "60", int, lo=20, hi=200)
 HOTWORDS_DIR = os.getenv("HOTWORDS_DIR", "/app/data/hotwords")      # 每账号一个文件
 HOTWORDS_SERVED_DIR = os.getenv("HOTWORDS_SERVED_DIR", "/usr/share/novnc")  # noVNC 静态兜底路径
 HOTWORDS_MAX_POOL = max(60, int(os.getenv("HOTWORDS_MAX_POOL", "320") or 320))
@@ -4815,10 +4867,15 @@ def main():
     if not AI_HOTWORDS_ENABLE:
         logger.info("  每日搜索词 = 关闭（AI_HOTWORDS_ENABLE=0，脚本走自己的热搜链路）")
     elif AI_API_KEY:
+        src = "AI_CONFIG 整包" if AI_CONFIG_USED else "单项环境变量"
         logger.info(f"  每日搜索词 = {AI_MODEL} · 每账号 {AI_WORDS_PER_ACCOUNT} 条"
                     f"（失败/额度不足自动退回热搜词）")
+        logger.info(f"    · 配置来源：{src}   接口 {AI_BASE_URL}   temperature={AI_TEMPERATURE}"
+                    f"   timeout={AI_TIMEOUT}s   key={AI_API_KEY[:5]}…{AI_API_KEY[-4:]}")
     else:
         logger.info("  每日搜索词 = 未配 AI_API_KEY（直接用热搜词，不调 AI）")
+        if AI_CONFIG_USED:
+            logger.warning("    · AI_CONFIG 已解析，但里面没有 api_key 字段 → 仍然不调 AI")
 
     # 单实例保护：若已有同脚本的任务实例在运行，直接退出，避免两个任务
     # 并发启动同一批 profile → Chromium 报「Profile error occurred」/互相抢占。
