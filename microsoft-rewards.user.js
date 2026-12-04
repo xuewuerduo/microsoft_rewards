@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.2.2
+// @version      1.2.3
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -7116,15 +7116,33 @@ const __scBgKeepAlive = (function() {
         CHAIN_MAX_PER_ROUND: 2,      // 每轮最多走几条完整链
         CHAIN_START_PROB: 0.55,      // 队列空时，这一条是否开新链
 
+        /* 链指纹：用链首词（去空格前 8 字）当身份，跨天也能认出来。
+           索引 `used` 只能管当天（每天词表不同），跨天要去重只能靠词本身。 */
+        chainKey(word) {
+            return String(word || "").replace(/\s+/g, "").slice(0, 8);
+        },
+
         chainState() {
             const today = Utils.getTodayNum();
             const name = String(PortResolver.accountName || "");
             const raw = GM_getValue("Config.wordChainState", null);
             const st = (raw && typeof raw === "object") ? raw : {};
             if (Number(st.date) !== today || String(st.name || "") !== name) {
-                return { date: today, name: name, used: [] };
+                /* 跨天：当天索引失效（词表换了），但「最近开过哪些链」要留着——
+                   同一个话题链第二天接着开，是最容易被看出机械的模式。
+                   按链首词记指纹，只保留最近 2 天。 */
+                const hist = Array.isArray(st.hist) ? st.hist.slice() : [];
+                if (Number(st.date) && Array.isArray(st.today) && st.today.length) {
+                    hist.push({ date: Number(st.date), keys: st.today.slice() });
+                }
+                return { date: today, name: name, used: [], today: [], hist: hist.slice(-2) };
             }
-            return { date: today, name: name, used: Array.isArray(st.used) ? st.used : [] };
+            return {
+                date: today, name: name,
+                used: Array.isArray(st.used) ? st.used : [],
+                today: Array.isArray(st.today) ? st.today : [],
+                hist: Array.isArray(st.hist) ? st.hist : [],
+            };
         },
 
         saveChainState(st) {
@@ -7156,15 +7174,23 @@ const __scBgKeepAlive = (function() {
 
             const st = this.chainState();
             const used = new Set(st.used);
+            /* 近两天开过的链首词：今天不再开同一条（换了个话题的人也还是会换话题） */
+            const recent = new Set();
+            (st.hist || []).forEach(h => (h.keys || []).forEach(k => recent.add(String(k))));
             const open = [];
             for (let i = 0; i < chains.length; i++) {
                 if (used.has(i)) continue;
-                if (Array.isArray(chains[i]) && chains[i].length >= 2) open.push(i);
+                const ch = chains[i];
+                if (!Array.isArray(ch) || ch.length < 2) continue;
+                if (recent.has(this.chainKey(ch[0]))) continue;
+                open.push(i);
             }
             if (!open.length) return "";
 
             const idx = open[Utils.randomRange(0, open.length - 1)];
             st.used.push(idx);
+            if (!Array.isArray(st.today)) st.today = [];
+            st.today.push(this.chainKey(chains[idx][0]));
             this.saveChainState(st);
             round.chains++;
 

@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.3"
+__version__ = "1.2.4"
 
 import os
 import re
@@ -540,11 +540,19 @@ HOTBOARD_PLATFORMS = [
     "weread", "weatheralarm", "earthquake", "history"
 ]
 HOTBOARD_CLEAN_PATTERN = re.compile(r'[^\u4e00-\u9fa5a-zA-Z0-9]')
+# 「实体词」平台：实测 44 个榜单，绝大多数标题都是长句/水贴（「XX官方回应XX」
+# 「临时超短趋势楼交流贴」），能直接当搜索词的只有书影音类——标题本身就是片名/书名。
+# 豆瓣小组、虎扑、NGA、知乎、V2EX 全是帖子体，一个都不能要，宁可直采少几条。
+HOTBOARD_CLEAN_PLATFORMS = {
+    "douban-movie", "weread", "hellogithub",
+}
 
-# ── 🔤 每日搜索词（热搜抓取 → DeepSeek 改写 → 按账号分发）──
+# ── 🔤 每日搜索词（热搜抓取 → 直采 + DeepSeek 改写 → 按账号分发）──
 # 链路：① 本地并发抓各平台热榜（快、免费、原始标题留在日志里可查）
 #       ② 交给 AI 做「挑 + 改」：剔梗词/灾难新闻、压长短标题、按话题链拼追问
-#       ③ AI 失败/没额度/超时 → 直接拿清洗后的热搜词兜底，签到不受影响
+#       ③ 直采：从实体词平台的热榜里挑「短、无媒体腔」的词直接用，占 per 的一定比例
+#          —— 签到只认「搜到结果」，直采词保证结果率，AI 词保证像人，两者掺着用
+#       ④ AI 失败/没额度/超时 → 直接拿清洗后的热搜词兜底，签到不受影响
 # 多账号：各账号的词允许重叠，但集合不能完全相同（避免两号搜出同一批词）。
 _AI_KEY_ALIAS = {
     "apikey": "api_key", "key": "api_key", "token": "api_key",
@@ -617,6 +625,13 @@ AI_MODEL = str(_ai_get(_AI_CONF, "model", "AI_MODEL", "deepseek-chat")).strip()
 AI_TIMEOUT = _ai_get(_AI_CONF, "timeout", "AI_TIMEOUT", "60", int, lo=10)   # 生成上百条要十几秒，别设太短
 AI_TEMPERATURE = _ai_get(_AI_CONF, "temperature", "AI_TEMPERATURE", "0.95", float, lo=0.0, hi=2.0)
 AI_WORDS_PER_ACCOUNT = _ai_get(_AI_CONF, "words_per_account", "AI_WORDS_PER_ACCOUNT", "60", int, lo=20, hi=200)
+# 直采比例：每账号 per 条里，有多少条直接取「筛过的短实体热榜词」。
+# 实测：44 个榜单筛下来每天只剩 10~15 条能用的（书影音名为主），所以默认 0.2；
+#              调高到 0.3 只会让词池更偏影视书，并不会更「像人」。
+# 0   = 全 AI（词好看但约八成搜不到结果）
+# 0.2 = 12/60 直采 + 48 AI（默认：结果率有底，主题不会过度集中）
+# 0.3 = 18/60 直采（候选往往不够，差额仍要热搜顶）
+HOTWORD_DIRECT_RATIO = _ai_get(_AI_CONF, "direct_ratio", "HOTWORD_DIRECT_RATIO", "0.2", float, lo=0.0, hi=0.7)
 HOTWORDS_DIR = os.getenv("HOTWORDS_DIR", "/app/data/hotwords")      # 每账号一个文件
 HOTWORDS_SERVED_DIR = os.getenv("HOTWORDS_SERVED_DIR", "/usr/share/novnc")  # noVNC 静态兜底路径
 HOTWORDS_MAX_POOL = max(60, int(os.getenv("HOTWORDS_MAX_POOL", "320") or 320))
@@ -626,6 +641,24 @@ HOTWORD_JUNK = re.compile(
     r"[vV]\d{2,}"
     r"|(下载|破解|绿色版|破解版|官网|网址|入口|安装包|源码|注册机|激活码|序列号|客服"
     r"|免费版|在线生成|生成器|输入法|编辑器|播放器|加速器|客户端|教程下载)"
+)
+# 媒体腔：直采时整条丢掉。真人不会打「XX官方回应XX传闻」这种句子，
+# 这种词搜出来的结果页也跟自己的搜索意图对不上，比 AI 词还假。
+HOTWORD_MEDIA = re.compile(
+    r"(回应|官宣|宣布|辟谣|致歉|道歉|通报|曝光|曝|疑似|疑|冲上|热搜|网友"
+    r"|定档|开播|收官|杀青|破纪录|登顶|霸榜|刷屏|反转|塌房|翻车|互撕"
+    r"|恋情|婚变|离婚|首发|亮相|揭晓|盘点|速看|提醒|注意)"
+)
+# 直采词的长度上限：实测超过 6 字基本都是标题句（「浙江作业熔断机制」「南天门计划来了」），
+# 能直接当搜索词的是 2~6 字的片名/书名/品类词。
+HOTWORD_DIRECT_MAXLEN = int(os.getenv("HOTWORD_DIRECT_MAXLEN", "6") or 6)
+# 直采额外的负面特征。热榜里大量是「帖子体」和「赛事/游戏公告」，这些当搜索词一眼假：
+#   「临时超短趋势楼交流贴」「xg对战dk开始了」「47版本活动跃迁其二」「谁才是GOAT」
+HOTWORD_DIRECT_BAD = re.compile(
+    r"(吗|呢|吧|呀|嘛|啊|咋|啥|怎么|为什么|如何|是否|有没有|要不要|值得"
+    r"|楼|贴|交流|分享|记录|求助|讨论|吐槽|请问|回复|置顶|更新中"
+    r"|对战|开打|争夺|决赛|联赛|赛季|版本|公告|祈愿|活动|上线|开服|攻略|阵容|副本"
+    r"|谁才是|我可能|我的|我在|来袭|必看|盘点|推荐|爆款)"
 )
 
 
@@ -670,7 +703,11 @@ def _word_ok(w: str) -> bool:
 
 def _fetch_hot_pool():
     """并发抓各平台热榜 → 去标点 → 剔站点用语 → 按前 6 字去重（同话题多标题只留一条）。
-    只用标准库 urllib（不依赖 requests，容器/本机都能跑）；全挂返回 []，不抛错。"""
+    只用标准库 urllib（不依赖 requests，容器/本机都能跑）；全挂返回 ([], [])，不抛错。
+
+    返回 (pool, clean_pool)：
+      pool       全部平台的词，打散后给 AI 当素材（多样性优先）
+      clean_pool 只来自 HOTBOARD_CLEAN_PLATFORMS 的词，给「直采」用（实体词优先）"""
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
@@ -681,25 +718,25 @@ def _fetch_hot_pool():
                 data = json.loads(r.read().decode("utf-8", "ignore"))
             lst = data.get("list", [])
             if not isinstance(lst, list):
-                return []
-            return [HOTBOARD_CLEAN_PATTERN.sub("", str(it.get("title", ""))) for it in lst]
+                return platform, []
+            return platform, [HOTBOARD_CLEAN_PATTERN.sub("", str(it.get("title", ""))) for it in lst]
         except Exception:
-            return []
+            return platform, []
 
     plats = list(HOTBOARD_PLATFORMS)
     random.shuffle(plats)
-    titles, ok = [], 0
+    tagged, ok = [], 0
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-            for res in ex.map(one, plats):
+            for platform, res in ex.map(one, plats):
                 if res:
                     ok += 1
-                    titles.extend(res)
+                    tagged.extend((w, platform in HOTBOARD_CLEAN_PLATFORMS) for w in res)
     except Exception as e:
         logger.warning(f"⚠️ 抓热搜异常：{e}")
 
-    pool, seen, pref = [], set(), set()
-    for w in titles:
+    pool, clean, seen, pref = [], [], set(), set()
+    for w, is_clean in tagged:
         if not _word_ok(w) or w in seen:
             continue
         key = w[:6]
@@ -708,9 +745,13 @@ def _fetch_hot_pool():
         seen.add(w)
         pref.add(key)
         pool.append(w)
+        if is_clean:
+            clean.append(w)
     random.shuffle(pool)
-    logger.info(f"🔥 热搜池：{ok}/{len(plats)} 个平台有返回 → 清洗去重后 {len(pool)} 条")
-    return pool[:HOTWORDS_MAX_POOL]
+    random.shuffle(clean)
+    logger.info(f"🔥 热搜池：{ok}/{len(plats)} 个平台有返回 → 清洗去重后 {len(pool)} 条"
+                f"（其中实体词平台 {len(clean)} 条可用于直采）")
+    return pool[:HOTWORDS_MAX_POOL], clean[:HOTWORDS_MAX_POOL]
 
 
 _AI_PROMPT = """下面是今天各平台热榜抓到的标题（原始、带媒体腔和站点用语）。
@@ -799,19 +840,30 @@ def _distribute_chains(chains, n_accounts, per):
     每个号都会把全部组拿走，词表一模一样）。"""
     if not chains:
         return [{"chains": [], "words": []} for _ in range(n_accounts)]
+    total = sum(len(c) for c in chains)
     out, seen_sets = [], []
     for _ in range(n_accounts):
         picked, words = [], []
         for _try in range(10):
             pool = chains[:]
             random.shuffle(pool)
-            keep = len(pool) if n_accounts == 1 else max(1, int(len(pool) * random.uniform(0.70, 0.95)))
-            picked, words, n = [], [], 0
-            for ch in pool[:keep]:
-                if n >= per and picked:
+            if n_accounts == 1:
+                target = per
+            elif total <= per * 1.15:
+                # 词池只够装一轮：每号按 72%~90% 取，靠「取多少」天然拉开差异。
+                # （若每号都按 per 贪心填满，池子刚好够时两号都会拿光整池，词表一模一样）
+                target = max(per // 2, int(total * random.uniform(0.72, 0.90)))
+            else:
+                target = per
+            picked, words, n, used = [], [], 0, set()
+            for ch in pool:
+                if n >= target and picked:
                     break
+                if any(w in used for w in ch):      # 补位时别把同一个词带进来
+                    continue
                 picked.append(list(ch))
                 words.extend(ch)
+                used.update(ch)
                 n += len(ch)
             if not any(set(words) == s for s in seen_sets):
                 break
@@ -826,6 +878,10 @@ def _distribute(words, n_accounts, per):
         return [[] for _ in range(n_accounts)]
     out, seen_sets = [], []
     k = min(per, len(words))
+    if len(words) <= per + 5:
+        # 池子刚好够抽满：每号少拿一成，否则每个账号的 random.sample 都会把整池拿走，
+        # 两个号的词表一模一样（多账号最容易被看出问题的形态）。
+        k = max(8, int(len(words) * 0.9))
     for _ in range(n_accounts):
         pick = random.sample(words, k)
         for _try in range(8):
@@ -835,6 +891,171 @@ def _distribute(words, n_accounts, per):
         seen_sets.append(set(pick))
         out.append(pick)
     return out
+
+
+def _direct_ok(w):
+    """直采候选：短 + 无媒体腔 + 不是帖子体/赛事公告 + 纯中文常用字。宁缺毋滥。"""
+    w = (w or "").strip()
+    if not _word_ok(w):
+        return False
+    if len(w) > HOTWORD_DIRECT_MAXLEN:
+        return False
+    if HOTWORD_MEDIA.search(w) or HOTWORD_DIRECT_BAD.search(w):
+        return False
+    # 直采只要纯中文：混了字母/数字的九成是型号、赛事代号或乱码
+    # （FM27足球经理、xg对战dk、伴奏探oo偵），AI 那边会处理带英文的真词
+    if not re.fullmatch(r"[\u4e00-\u9fa5]+", w):
+        return False
+    # 繁体/生僻字：热榜里偶发「伴奏子別」「探oo偵」这种编码脏数据，GB2312 编不过就丢
+    try:
+        w.encode("gb2312")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _soft_ok(w):
+    """兜底用的宽松版：不要求 6 字以内，但仍不许帖子体/媒体腔/型号代号。
+    AI 挂掉时用它挑热搜词，避免「临时超短趋势楼交流贴」这类词直接进词表。"""
+    w = (w or "").strip()
+    if not _word_ok(w) or len(w) > 8:
+        return False
+    if HOTWORD_MEDIA.search(w) or HOTWORD_DIRECT_BAD.search(w):
+        return False
+    if not re.fullmatch(r"[\u4e00-\u9fa5]+", w):
+        return False
+    try:
+        w.encode("gb2312")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _pick_direct(clean_pool, pool, want):
+    """挑 want 条可直接搜的词：实体词平台优先，按前 4 字跨话题打散（同话题只留一条），
+    不够再用全量池里同样过筛的词补。返回顺序已打乱。"""
+    out, topics = [], set()
+    for w in clean_pool:
+        if not _direct_ok(w):
+            continue
+        k = w[:4]
+        if k in topics:
+            continue
+        topics.add(k)
+        out.append(w)
+    if len(out) < want:
+        have = set(out)
+        for w in pool:
+            if w in have or not _direct_ok(w):
+                continue
+            out.append(w)
+    random.shuffle(out)
+    return out[:max(want, 1)]
+
+
+def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
+    """抓词 → 直采 + AI → 按账号分发。纯内存、不写任何文件：
+    面板的 generate_hotwords 和 tools/hotwords_probe.py 共用这一份逻辑，避免两边跑偏。
+
+    返回 (mapping, meta)：
+      mapping[name] = {"chains": [[词,词,..]], "words": [扁平词表]}
+      meta = {source, pool, clean, direct, direct_cand, ai_words, chains, usage, error}
+    """
+    meta = {"source": "", "pool": 0, "clean": 0, "direct": 0, "direct_cand": 0,
+            "direct_used": 0, "direct_words": [], "loose_words": 0, "ai_words": 0,
+            "chains": 0, "usage": {}, "error": ""}
+    if pool is None or clean_pool is None:
+        pool, clean_pool = _fetch_hot_pool()
+    meta["pool"], meta["clean"] = len(pool), len(clean_pool)
+
+    # 直采配额：至少给 AI 留 10 条，否则链就搭不起来了
+    n_direct = int(round(per * HOTWORD_DIRECT_RATIO)) if HOTWORD_DIRECT_RATIO > 0 else 0
+    n_direct = max(0, min(n_direct, per - 10))
+    n_ai = per - n_direct
+    meta["direct"] = n_direct
+
+    chains, words, source = [], [], ""
+    if not use_ai:
+        meta["error"] = "已关闭 AI（--no-ai）"
+    elif not AI_API_KEY:
+        meta["error"] = "未配置 AI_API_KEY"
+    elif not pool:
+        meta["error"] = "热搜池为空"
+    else:
+        want = max(n_ai + 15, int(n_ai * len(names) * 0.8))
+        try:
+            chains, usage = _ai_hotwords(pool, want)
+            words = [w for c in chains for w in c]
+            meta["usage"] = usage if isinstance(usage, dict) else {}
+            source = "ai"
+            if len(words) < n_ai:
+                meta["error"] = f"AI 只给了 {len(words)} 条（要 {n_ai} 条）"
+        except Exception as e:
+            meta["error"] = f"AI 生成失败：{e}"
+            chains, words = [], []
+
+    meta["ai_words"] = len(words)
+    meta["chains"] = len([c for c in chains if len(c) >= 2])
+
+    # AI 不够 → 用热搜池补齐（补齐的词单条成组，脚本当独立词随机抽，不占链名额）
+    # 补齐顺序也有讲究：先用筛过的短实体词 → 再用别的过筛词 → 实在不够才用全量池，
+    # 否则 AI 一挂，兜底词池里就全是「XX官方回应XX」这种媒体腔，比 AI 词还假。
+    if len(words) < n_ai and pool:
+        have = set(words)
+        need = max(0, n_ai - len(words))
+        tier1 = [w for w in clean_pool if w not in have and _direct_ok(w)]
+        taken = have | set(tier1)
+        tier2 = [w for w in pool if w not in taken and _direct_ok(w)]
+        taken |= set(tier2)
+        # 第三档：放宽到 12 字，但仍剔除帖子体/媒体腔/型号代号
+        tier3 = [w for w in pool if w not in taken and _soft_ok(w)]
+        taken |= set(tier3)
+        extra = tier1 + tier2 + tier3
+        # 第四档：干净词实在凑不够才用未过滤的热搜词。签到比词好看重要，
+        # 但会用 meta["loose_words"] 标出多少条走了这一档，日志里能看到。
+        short = max(0, need - len(extra))
+        tier4 = [w for w in pool if w not in taken][:short] if short else []
+        meta["loose_words"] = len(tier4)
+        extra = (extra + tier4)[:need]
+        if extra:
+            chains = chains + [[w] for w in extra]
+            words = words + extra
+            source = "ai+hotboard" if source == "ai" else "hotboard"
+
+    if not words:
+        meta["source"] = "none"
+        return {n: {"chains": [], "words": []} for n in names}, meta
+
+    real = [c for c in chains if len(c) >= 2]
+    if real and n_ai > 0:
+        picked = _distribute_chains(chains, len(names), n_ai)
+    else:
+        picked = [{"chains": [], "words": ws}
+                  for ws in _distribute(words, len(names), n_ai)]
+
+    mapping = {n: {"chains": picked[i]["chains"], "words": list(picked[i]["words"])}
+               for i, n in enumerate(names)}
+
+    # 直采：短实体词各号独立抽（允许重叠，集合不能完全相同）。
+    # 只在 AI 真出了词时才叠加：AI 全挂时词表本身就是热榜词，再叠一遍只会同源重复、
+    # 把条数从 40+ 缩水到 20 出头。
+    if n_direct > 0 and meta["ai_words"] > 0:
+        cand = _pick_direct(clean_pool, pool, max(n_direct * 3, n_direct + 10))
+        meta["direct_cand"] = len(cand)
+        if cand:
+            counts, used_direct = [], set()
+            for i, ws in enumerate(_distribute(cand, len(names), n_direct)):
+                n = names[i]
+                have = set(mapping[n]["words"])
+                add = [w for w in ws if w not in have][:n_direct]
+                mapping[n]["words"].extend(add)
+                counts.append(len(add))
+                used_direct.update(add)
+            meta["direct_used"] = min(counts) if counts else 0
+            meta["direct_words"] = sorted(used_direct)
+
+    meta["source"] = source or "hotboard"
+    return mapping, meta
 
 
 def _hotwords_state_path():
@@ -945,53 +1166,34 @@ def generate_hotwords(accounts):
             logger.info(f"🔤 复用今日搜索词：{len(names)} 个账号（{day}，{st.get('source')}），不再重复生成")
             return
 
-    logger.info(f"🔤 每日搜索词：每账号 {per} 条，共 {len(names)} 个账号"
+    n_direct = max(0, min(int(round(per * HOTWORD_DIRECT_RATIO)), per - 10))
+    logger.info(f"🔤 每日搜索词：每账号 {per} 条（AI {per - n_direct} + 直采 {n_direct}），"
+                f"共 {len(names)} 个账号"
                 f"（{('模型 ' + AI_MODEL) if AI_API_KEY else '未配 AI_API_KEY，走热搜'}）")
-    pool = _fetch_hot_pool()
-    chains, source, usage = [], "", {}
-    words = []
 
-    if not AI_API_KEY:
-        logger.info("   · 未配置 AI_API_KEY → 直接用热搜词兜底")
-    elif not pool:
-        logger.info("   · 热搜池为空，没有可改写的素材 → 跳过 AI")
-    else:
-        want = max(per + 20, int(per * len(names) * 0.7))
-        try:
-            t0 = time.time()
-            chains, usage = _ai_hotwords(pool, want)
-            words = [w for c in chains for w in c]
-            if len(words) >= per:
-                source = "ai"
-                logger.info(f"   🤖 AI 生成 {len(words)} 条 / {len(chains)} 组话题链（{AI_MODEL}，"
-                            f"{time.time()-t0:.1f}s，token 入 {usage.get('prompt_tokens', '?')}"
-                            f" / 出 {usage.get('completion_tokens', '?')}）")
-            else:
-                logger.warning(f"   ⚠️ AI 只给出 {len(words)} 条（每账号要 {per} 条）→ 用热搜词补齐")
-                source = "ai"
-        except Exception as e:
-            logger.warning(f"   ⚠️ AI 生成失败：{e}")
-            logger.warning("   ↳ 改用热搜词兜底（额度不足 / 超时 / 网络问题都走这条）")
-
-    if len(words) < per + 5:
-        have = set(words)
-        extra = [w for w in pool if w not in have]
-        words = words + extra
-        # 补齐的词单独成组（每组 1 条）：脚本只把 ≥2 条的组当「联动链」，
-        # 所以它们仍按独立词随机抽，不会打断真正的链。
-        chains = chains + [[w] for w in extra]
-        source = "ai+hotboard" if words and source == "ai" else ("hotboard" if extra else source)
-
-    if not words:
+    t0 = time.time()
+    mapping, meta = _build_word_mapping(names, per)
+    if meta["error"]:
+        logger.warning(f"   ⚠️ {meta['error']} → 这部分改用热搜词兜底")
+    if meta["ai_words"]:
+        u = meta["usage"] or {}
+        logger.info(f"   🤖 AI 生成 {meta['ai_words']} 条 / {meta['chains']} 组链（{AI_MODEL}，"
+                    f"{time.time()-t0:.1f}s，token 入 {u.get('prompt_tokens', '?')}"
+                    f" / 出 {u.get('completion_tokens', '?')}）")
+    if meta["direct_used"]:
+        logger.info(f"   📌 直采 {meta['direct_used']} 条/号（候选 {meta['direct_cand']} 条，"
+                    f"已剔媒体腔 / 超 {HOTWORD_DIRECT_MAXLEN} 字的长标题）")
+    elif meta["direct"]:
+        logger.info(f"   📌 想直采 {meta['direct']} 条/号，可用候选只有 {meta['direct_cand']} 条"
+                    f" → 差额由热搜词补")
+    if meta.get("loose_words"):
+        logger.warning(f"   ⚠️ 其中 {meta['loose_words']} 条是未过滤的热搜词"
+                       f"（干净词不够凑满 {per} 条，AI 正常时不会出现）")
+    if meta["source"] == "none":
         logger.warning("   ⚠️ 既没拿到 AI 词也没拿到热搜词 → 脚本会用自带词池，不影响签到")
         return
 
-    real_chains = [c for c in chains if len(c) >= 2]
-    if real_chains:
-        mapping = dict(zip(names, _distribute_chains(chains, len(names), per)))
-    else:
-        mapping = {n: {"chains": [], "words": ws}
-                   for n, ws in zip(names, _distribute(words, len(names), per))}
+    source = meta["source"]
     _write_hotwords(mapping, source, day)
     _save_hotwords_state(day, source, mapping)
     for n in names:

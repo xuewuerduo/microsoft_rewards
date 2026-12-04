@@ -9,8 +9,8 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.2.2** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.3 | `__version__` |
+| 脚本 `microsoft-rewards.user.js` | **1.2.3** | 第 4 行 `// @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.4 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -50,6 +50,7 @@
 | `tools/sc_deploy.py` | 脚本猫部署/更新工具（`installByCode` 覆盖安装、Cookie 授权） |
 | `tools/sc_sync.py` | 发布到脚本猫商店 #6006 |
 | `tools/version_sync.py` | 把 README 的版本表同步成脚本 `@version`（提交前自动跑） |
+| `tools/hotwords_probe.py` | **只验证搜索词**：抓词 + 打印每号词表，不启动浏览器、不写容器目录 |
 | `tools/CHANGELOG.md` | 每个版本的改动说明（改了什么/为什么/怎么验证） |
 | `build/` | 朱雀镜像构建物（Dockerfile、浏览器启动脚本、扩展包） |
 | `docs/` | 调度与节拍说明 |
@@ -121,7 +122,15 @@
 
 ### 每日搜索词（zy.py v1.2.0 起）
 
-启动前抓热榜 → 交给 DeepSeek 改写成人话 → **每账号一个词文件**。AI 不可用时自动退回热搜原词，签到不受影响。
+启动前抓热榜 → **直采一部分 + DeepSeek 改写一部分** → **每账号一个词文件**。AI 不可用时自动退回热搜原词，签到不受影响。
+
+**为什么要直采（v1.2.4 起）**：AI 词好看，但约八成搜不到结果——签到只认「搜到东西」。
+所以每号固定掺一批**热榜里筛过的短实体词**（2–6 字、纯中文、无媒体腔/帖子体/型号代号），
+保证结果率；其余仍由 AI 生成，保证像人。默认 `HOTWORD_DIRECT_RATIO=0.2`（12/60）。
+
+实测 44 个榜单后只留了 3 个能直采的平台（豆瓣电影、微信读书、HelloGitHub）——
+其余全是「XX官方回应XX」「临时超短趋势楼交流贴」这类长句水贴，当搜索词一眼假。
+所以直采每天只能供 10~20 条，调高比例只会让词池更偏影视书。
 
 **话题链联动（v1.2.3 起）**：AI 输出时把词按「主题 → 追问」分成 2–3 条一组，脚本执行时
 **每条链连着搜**（间隔仍是 180±15 秒），不像以前那样每条独立随机。规则是「模式 A」：
@@ -129,14 +138,19 @@
 - 每轮最多走 **2 条完整链**，其余搜索仍从池里随机抽独立词 —— 人就是钻几下、跳出去、再钻；
 - 开新链前掷骰子（55%），不会一上来就顺着钻；
 - 链的游标存 GM（按日期+账号），**一天内每条链只走一次**，跨轮续接不重头；
+- **跨天也不会重复开同一条链**（v1.2.4 起）：按链首词记指纹，最近 2 天开过的链今天跳过；
 - 走热搜兜底时没有链结构，行为与旧版一致。
+
+**先看词再生效**：`python tools/hotwords_probe.py` 只抓词、打印每个账号会拿到什么，
+不启动浏览器、不写容器目录。`--no-ai` 看纯热榜效果，`--ratio 0.3` 试别的比例，
+`--save tmp/x.json` 存下来对比。
 
 **最省事的配法：只配一个 `AI_CONFIG`**，把下面这些全塞进一段 JSON。单项变量仍然有效，
 但两处都配且值不同时**以 `AI_CONFIG` 为准**（日志会打一行冲突提示）。
 
 ```json
 {"api_key":"sk-xxx","base_url":"https://api.deepseek.com","model":"deepseek-chat",
- "temperature":0.95,"timeout":60,"words_per_account":60,"enable":true}
+ "temperature":0.95,"timeout":60,"words_per_account":60,"direct_ratio":0.2,"enable":true}
 ```
 
 键名**不挑写法**：`api_key`、`API_KEY`、`apiKey`、`key`、`AI_API_KEY` 都等价；
@@ -151,6 +165,7 @@ JSON 写坏（少引号等）不会让任务崩，会打一行 `⚠️ AI_CONFIG
 | `AI_MODEL` | `deepseek-chat` | 模型名 |
 | `AI_BASE_URL` | `https://api.deepseek.com` | 接口地址 |
 | `AI_WORDS_PER_ACCOUNT` | `60` | 每账号生成多少条（20–200） |
+| `HOTWORD_DIRECT_RATIO` | `0.2` | 每号有多少条直接取热榜短实体词（0–0.7）。0 = 全 AI |
 | `AI_TEMPERATURE` | `0.95` | 温度，低了词会死板（0–2） |
 | `AI_TIMEOUT` | `60` | 生成上百条要十几秒，别设太短（≥10） |
 | `AI_HOTWORDS_ENABLE` | `1` | `0` = 整套关掉，脚本走自己的 uapis 链路 |
