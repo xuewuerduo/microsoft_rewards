@@ -11,7 +11,30 @@
 - 只影响 `zy.py` / `sc_deploy.py`、没动脚本本体时，用 `## v<版本号> · <日期>（仅 zy.py / sc_deploy.py）`。
 - **四个文件独立发版**：只升真正改过的文件，没动的保持原样。标题括号里写清动了谁（如「脚本本体」「仅 zy.py」）。
   版本号在不同文件之间可能撞号（脚本 1.2.0 与 zy.py 1.2.0 是两次无关的发布），
-  认版本时永远带上文件名，别只说「v1.2.0」。当前各文件版本见仓库根目录 `VERSION.md`。
+  认版本时永远带上文件名，别只说「v1.2.0」。当前各文件版本见仓库根目录 `README.md` 顶部（自动生成，勿手改）。
+
+---
+
+## v1.2.0-docs · 2026-12-04（仅文档与工具：说明文件合并、README 版本号自动同步）
+
+> 只动文档与新增工具，**脚本本体仍 1.2.0、`zy.py` 仍 1.1.9，没有任何代码行为变化**，
+> 容器侧不需要做任何操作。
+
+- **改了什么**：
+  1. 删掉根目录 `VERSION.md`，需要的内容并入 `README.md`——仓库里只留一份说明文件；
+  2. 新增 `tools/version_sync.py`：以脚本 `@version` 为**唯一来源**，重写 README 顶部的版本表；
+     带 `--check`（不一致时退出码 1）和 `--install-hook`（安装 pre-commit 钩子）；
+  3. 装了 `.git/hooks/pre-commit`：每次 `git commit` 自动重写 README 并 `git add`，版本号不会再错位。
+- **为什么改**：版本号散在四个文件里，另有一份手写的版本表要人肉同步，改完脚本经常忘记改文档，
+  于是出现「文档写 1.2.0、脚本其实 1.1.8」这种要靠翻代码才能确认的情况。现在只保留一处真相源。
+- **影响文件**：`README.md`（顶部改为自动生成块 + 重写《版本与更新》一节）、
+  `tools/version_sync.py`（新增）、`VERSION.md`（删除）、`tools/CHANGELOG.md`。
+- **怎么验证**：
+  - `python tools/version_sync.py --check` → 打印「README 版本表已是最新」且退出码 0；
+  - 把 README 里的脚本版本改成任意错值再 `git commit`，提交里 README 应已被纠回脚本版本；
+  - 改了脚本 `@version` 后不动 README、直接 `git commit`，README 应自动跟着变。
+- **指纹**：`README.md` **247 行 / `cf5f4814`**；`tools/version_sync.py` **195 行 / `5b012c33`**；
+  `microsoft-rewards.user.js` 未动，仍 **11648 行 / `0d4eae5f`**。
 
 ---
 

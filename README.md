@@ -3,7 +3,20 @@
 在朱雀面板里每天跑一次：拉起 Chromium → 用脚本猫执行签到脚本 → 完成后自动关浏览器。
 面向无人值守，日志足够自己排查问题。
 
-**当前版本：脚本 1.2.0 / `zy.py` 1.1.9** —— 四个文件独立发版，各自的确切版本见 [VERSION.md](VERSION.md)。
+<!-- VERSION:BEGIN 本段由 tools/version_sync.py 自动生成，唯一来源是脚本 @version，勿手改 -->
+
+**四个文件独立发版**：只改哪个就升哪个，互不牵连。下表由脚本 `@version` 自动生成。
+
+| 文件 | 当前版本 | 版本号定义在 |
+| --- | --- | --- |
+| 脚本 `microsoft-rewards.user.js` | **1.2.0** | 第 4 行 `// @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.1.9 | `__version__` |
+| 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
+| 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
+
+> 版本号撞车是正常的（脚本 1.2.0 和 `zy.py` 将来的 1.2.0 是两次无关的发布）。
+> 认版本时带上文件名：说「脚本 vX」/「zy.py vY」，别只说「vX」。
+<!-- VERSION:END -->
 
 ---
 
@@ -24,7 +37,7 @@
 - **签到逻辑全在脚本里**，`zy.py` 只负责开浏览器、供计划、收日志、收工。
 - **收工时间以 `zy.py` 为准**：它把 `runUntil` 写进端口表，脚本按这个判断「还在不在运行时段」，
   面板里脚本的 `Config.winTime` 在容器内不生效。
-- **脚本的更新源是 Gitea raw，不是脚本猫商店**（详见 VERSION.md）。
+- **脚本的更新源是 Gitea raw，不是脚本猫商店**（`sc_deploy.py` 里写死，见《版本与更新》）。
 
 ---
 
@@ -36,8 +49,8 @@
 | `tools/zy.py` | 面板任务外壳，**容器内改名为 `启动浏览器_朱雀.py`** |
 | `tools/sc_deploy.py` | 脚本猫部署/更新工具（`installByCode` 覆盖安装、Cookie 授权） |
 | `tools/sc_sync.py` | 发布到脚本猫商店 #6006 |
+| `tools/version_sync.py` | 把 README 的版本表同步成脚本 `@version`（提交前自动跑） |
 | `tools/CHANGELOG.md` | 每个版本的改动说明（改了什么/为什么/怎么验证） |
-| `VERSION.md` | 四个文件各自当前版本、部署对应关系、发版流程 |
 | `build/` | 朱雀镜像构建物（Dockerfile、浏览器启动脚本、扩展包） |
 | `docs/` | 调度与节拍说明 |
 
@@ -154,10 +167,79 @@ v1.2.0 已修（面板回读 0 会盖掉已读进度）。低于这个版本请�
 
 ## 版本与更新
 
-- **当前各文件版本 + 怎么核对线上版本** → [VERSION.md](VERSION.md)
-- **每个版本改了什么、为什么改、怎么验证** → [tools/CHANGELOG.md](tools/CHANGELOG.md)
+### 四个文件各自独立发版
 
-发版只升真正改过的文件；改完记得同步 `VERSION.md` 的版本表。
+只改哪个就升哪个，互不牵连：改一行 `zy.py` 不会触发容器重装脚本。
+
+| 文件 | 什么时候升 | 定义在 |
+| --- | --- | --- |
+| `microsoft-rewards.user.js` | 改了签到逻辑 | 第 4 行 `// @version` |
+| `tools/zy.py` | 改了面板外壳 | 文件头 `__version__` |
+| `tools/sc_deploy.py` | 改了部署 / 更新逻辑 | 文件头 `__version__` |
+| `tools/sc_sync.py` | 改了商店发布逻辑 | 文件头 `__version__` |
+
+代价是同一时刻版本号不同，**看日志时别拿它们互相比对**（见下）。
+
+### README 的版本号是自动的
+
+本文件**顶部那张版本表**由 `tools/version_sync.py` 生成，**唯一来源是脚本的 `@version`**：
+
+- `.git/hooks/pre-commit` 在每次 `git commit` 时自动重写——钩子装一次即可：
+  ```
+  python tools/version_sync.py --install-hook
+  ```
+- 手动同步：`python tools/version_sync.py`
+- 只检查不改（CI/自查用）：`python tools/version_sync.py --check`，不一致返回退出码 1
+
+所以日常只需要改脚本的 `@version`，README 会自己跟上，不用手改任何版本号。
+
+### 怎么确认线上跑的是哪版
+
+看启动那几行日志：
+
+```
+🚀 微软积分任务 zy.py v1.1.9 启动          ← tools/zy.py 的版本
+✅ 脚本已安装 — 微软积分（优化版） v1.2.0   ← 容器里脚本的 @version
+🔎 账号 xxx 脚本已是最新 v1.2.0（已启用）   ← 与 Gitea 源站比对的结果
+```
+
+前一行是 `zy.py`，后两行是脚本，**本来就不该相等**。
+真正要核对的是后两行是不是同一个版本：不同说明容器还没拉到源站版本，
+往上找有没有 `⬆️ 脚本 vA 落后于源站 vB` 以及它后面是否 `install success`。
+
+- 查 `zy.py` 版本（不用等任务跑）：`python3 /app/data/scripts/启动浏览器_朱雀.py --version`
+- 核对文件是不是同一份：行数与 MD5 前 8 位写在 `tools/CHANGELOG.md` 对应版本那一节，上传后 `md5sum` 比一下
+
+### 脚本的更新源是 Gitea，不是商店
+
+`tools/sc_deploy.py` 里写死的源站：
+
+```
+https://gitea.zh-cc.top/lilonglong/microsoft_rewards/raw/branch/main/microsoft-rewards.user.js
+```
+
+`zy.py` 每次开跑前拿它和容器里装着的比，旧了才用 `installByCode` 覆盖安装。
+**商店 #6006 只影响别人手动安装，容器根本不看它。**
+
+所以 `❌ 开启「静默更新」失败` 是正常现象：v1.1.6 起已改走 `installByCode` 直接覆盖，
+不再依赖那个扩展开关。
+
+### 发版步骤
+
+1. 改代码
+2. **只升本次真正改过的那个文件的版本号**（脚本改 `// @version`，其余改 `__version__`）
+3. 在 `tools/CHANGELOG.md` **最上面**加一节 `## vX.Y.Z · YYYY-MM-DD`，
+   写清：改了什么 / 为什么改 / 影响哪些文件（含行数 + MD5 前 8 位）/ 怎么验证
+4. `git add -A && git commit`（钩子会自动把 README 版本表对齐脚本版本）
+5. `git push origin main`
+6. 按改动范围部署：
+   - 动了脚本 → 不用管，下次任务启动自动更新
+   - 动了 `tools/zy.py` / `sc_deploy.py` → 面板侧重新拉 `tools/zy.py`，存成 `启动浏览器_朱雀.py`
+7. 需要同步商店时再执行：`python tools/sc_sync.py --push --url <webhook>`
+
+> 第 2 步只升真改过的文件，别顺手把四个全升——那会让容器白跑一次脚本重装。
+
+---
 
 ## 相关链接
 
