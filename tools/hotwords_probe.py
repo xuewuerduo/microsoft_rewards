@@ -53,7 +53,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.16"
+PROBE_VERSION = "1.0.17"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -743,7 +743,9 @@ def main():
         d = meta.get("ai_diag") or {}
         if d:
             if d.get("model"):
-                print(f"   模型    {d['model']} @ {zy.AI_BASE_URL}"
+                # 多平台时诊断里记的是实际失败那条的地址；旧引擎没记才退回全局的
+                bu = d.get("base_url") or zy.AI_BASE_URL
+                print(f"   模型    {d['model']} @ {bu}"
                       f"（max_tokens={d.get('max_tokens')}）")
             if d.get("head"):
                 print(f"   正文    {d['head'][:160].replace(chr(10), ' / ')}")

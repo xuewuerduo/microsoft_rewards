@@ -17,7 +17,7 @@
 
 ## v1.2.18 · 2026-12-05（仅 zy.py + tools/hotwords_probe.py：AI_CONFIG 带下划线的键读不到 + 预演新增环境变量报告）
 
-> `tools/zy.py` 1.2.17 → **1.2.18**（6680 行 / `5cb90362`）；`tools/hotwords_probe.py` 1.0.15 → **1.0.16**（847 行 / `0e37b7cf`）。
+> `tools/zy.py` 1.2.17 → **1.2.18**（6680 行 / `5cb90362`）；`tools/hotwords_probe.py` 1.0.15 → **1.0.17**（849 行 / `edd2a250`）。
 > 脚本本体 `microsoft-rewards.user.js` 没动，仍是 1.2.3。
 
 - **改了什么**：
@@ -32,6 +32,9 @@
      （enable / temperature / timeout / words_per_account / max_tokens / feed_n /
      direct_ratio / direct_len），以及 AI_API_KEY、BING_ACCOUNTS 单项环境变量设没设。
      `--diag` 诊断模式也打这块。环境变量 AI_CONFIG 被更高优先级的配置文件盖住时会提示。
+  3. 修预演诊断行：多平台时「模型 xxx @ 地址」之前写死显示全局地址，
+     现在显示**实际失败那条**的地址（诊断信息里本来就记了），
+     跨平台降级时能一眼看出是哪个平台挂的。
 - **为什么改**：线上想调 max_tokens / feed_n 调不动——不是没生效的错觉，是真读不到；
   另外面板配置了 platforms 之后没法一眼确认「环境变量读没读到、读到的是不是这份」。
 - **影响文件**：`tools/zy.py`（`_ai_get` 多一次归一键兜底查找，约 +4 行）、
