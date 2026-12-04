@@ -53,7 +53,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.17"
+PROBE_VERSION = "1.0.18"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -143,9 +143,19 @@ def first_key(zy):
 def use_only_model(zy, model, base_url=None, api_key=None):
     """把这一轮的模型链收成一条（不动 AI_CONFIG / 面板配置）。
     如果这个名字本来就在配置的链里，沿用它的 base_url / api_key（跨平台也不会打错地址）。
-    老引擎没有 AI_PROVIDERS，退回只改 AI_MODEL——那版请求用的就是它。"""
-    if hasattr(zy, "_ai_providers") and (not base_url or not api_key):
-        for p in zy._ai_providers():
+    老引擎没有 AI_PROVIDERS，退回只改 AI_MODEL——那版请求用的就是它。
+
+    查找必须基于**原始链**（AI_PROVIDERS）：compare 跑第二个模型时，override 里
+    还挂着上一个模型截断后的链，在里面搜不到下一轮的模型，key 会漏成空——
+    platforms 写法顶层又没 key，于是被误判「未配置 AI key」整条跳过。"""
+    provs = getattr(zy, "AI_PROVIDERS", None)
+    if not provs and hasattr(zy, "_ai_providers"):
+        try:
+            provs = zy._ai_providers()
+        except Exception:
+            provs = []
+    if provs and (not base_url or not api_key):
+        for p in provs:
             if p["model"] == model:
                 base_url = base_url or p["base_url"]
                 api_key = api_key or p["api_key"]
