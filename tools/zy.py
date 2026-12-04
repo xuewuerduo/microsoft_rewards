@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.6"
+__version__ = "1.2.7"
 
 import os
 import re
@@ -530,7 +530,7 @@ SC_EXT_ID = "ndcooeababalnlpkfedmmbbbgkljhpjf"  # 脚本猫扩展 ID（Chrome �
 # 本地不再生成热搜词文件（如仍需保留可设 True）
 GENERATE_HOTBOARD = False   # 是否在启动前生成热搜词文件
 HOTBOARD_OUTPUT = os.getenv("ZHUQUE_HOTBOARD_OUTPUT", "/opt/novnc/hotboard_all.json")  # 输出文件（noVNC 静态目录）
-HOTBOARD_API = "https://uapis.cn/api/v1/misc/hotboard"
+HOTBOARD_API = "https://uapis.cn/api/v1/misc/hotboard"   # 默认源；实际抓取走 HOTBOARD_SOURCES
 HOTBOARD_PLATFORMS = [
     "bilibili", "acfun", "weibo", "zhihu", "zhihu-daily", "douyin", "kuaishou",
     "douban-movie", "douban-group", "tieba", "hupu", "ngabbs",
@@ -545,13 +545,59 @@ HOTBOARD_PLATFORMS = [
 # 现在只抓 16 个（白名单平台优先），3 并发 + 随机间隔，总量降一个数量级。
 HOTBOARD_MAX_PLATFORMS = max(6, min(44, int(os.getenv("HOTBOARD_MAX_PLATFORMS", "16") or 16)))
 HOTBOARD_WORKERS = max(1, min(8, int(os.getenv("HOTBOARD_WORKERS", "3") or 3)))
+HOTBOARD_TIMEOUT = max(3, min(30, int(os.getenv("HOTBOARD_TIMEOUT", "8") or 8)))
+# 多源依次尝试的总时限：全挂也不能把启动卡住（AI 和浏览器还在后面排队）
+HOTBOARD_DEADLINE = max(10, min(180, int(os.getenv("HOTBOARD_DEADLINE", "45") or 45)))
+# 攒到这么多词就够 AI 生成了，后面的备用源不必再试
+HOTBOARD_ENOUGH = max(30, min(400, int(os.getenv("HOTBOARD_ENOUGH", "80") or 80)))
 HOTBOARD_CLEAN_PATTERN = re.compile(r'[^\u4e00-\u9fa5a-zA-Z0-9]')
+HOTBOARD_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 # 「实体词」平台：实测 44 个榜单，绝大多数标题都是长句/水贴（「XX官方回应XX」
 # 「临时超短趋势楼交流贴」），能直接当搜索词的只有书影音类——标题本身就是片名/书名。
 # 豆瓣小组、虎扑、NGA、知乎、V2EX 全是帖子体，一个都不能要，宁可直采少几条。
 HOTBOARD_CLEAN_PLATFORMS = {
     "douban-movie", "weread", "hellogithub",
 }
+
+# ── 热榜源：按优先级排列，一个源整体不可用（429 / 证书过期 / 改版）就换下一个 ──
+# 每个源两种形态：
+#   platforms={平台: 该源的参数}   → 多平台源，每个平台一次请求
+#   single=平台名                   → 单平台源，一次请求（官方/专题接口）
+# 换源是有必要的：uapis.cn 按出口 IP 限流，一旦 429 十几分钟内全挂；
+# 60s、codelife、豆瓣、百度各自独立计数，一个挂了立刻换另一个，词就不断。
+_HB_60S = {
+    "weibo": "weibo", "zhihu": "zhihu", "bilibili": "bili", "douyin": "douyin",
+    "baidu": "baidu", "toutiao": "toutiao", "ithome": "ithome", "juejin": "juejin",
+    "v2ex": "v2ex", "36kr": "36kr", "hupu": "hupu", "tieba": "tieba",
+}
+HOTBOARD_SOURCES = [
+    {"name": "uapis", "tpl": "https://uapis.cn/api/v1/misc/hotboard?type={p}",
+     "platforms": {p: p for p in HOTBOARD_PLATFORMS}},
+    {"name": "60s", "tpl": "https://60s.viki.moe/v2/{p}", "platforms": _HB_60S},
+    {"name": "codelife", "tpl": "https://api.codelife.cc/api/top/list?lang=cn&id={p}",
+     "platforms": {"weibo": "KqndgxeLl9", "zhihu": "mproPpoq6O", "baidu": "Jb0vmloB1G"}},
+    # 单平台源：只在多平台源都没给出「实体词」时才用，补上直采的种子
+    {"name": "豆瓣热门", "single": "douban-movie", "referer": "https://movie.douban.com/",
+     "tpl": "https://movie.douban.com/j/search_subjects?type=movie"
+            "&tag=%E7%83%AD%E9%97%A8&page_limit=20&page_start=0"},
+    {"name": "百度热搜", "single": "baidu", "referer": "https://top.baidu.com/",
+     "tpl": "https://top.baidu.com/api/board?platform=wise&tab=realtime"},
+    {"name": "IT之家热榜", "single": "ithome", "referer": "https://www.ithome.com/",
+     "tpl": "https://m.ithome.com/api/news/newslistpageget?Tag=%E7%83%AD%E6%A6%9C&ot=0"},
+    {"name": "B站热门", "single": "bilibili", "referer": "https://www.bilibili.com/",
+     "tpl": "https://api.bilibili.com/x/web-interface/popular?ps=30&pn=1"},
+]
+# 自建/第三方接口（可选）：环境变量 HOTBOARD_APIS 用 ; 或换行分隔多个 URL 模板，
+# 模板里用 {p} 表示平台名（与 uapis 同一套命名），没有 {p} 就整条只请求一次。
+# 优先级最低——前面全挂了才会用它。
+for _i, _u in enumerate([x.strip() for x in
+                         re.split(r"[;\n]", os.getenv("HOTBOARD_APIS", "")) if x.strip()]):
+    HOTBOARD_SOURCES.append({
+        "name": f"自定义{_i + 1}", "tpl": _u,
+        "platforms": ({p: p for p in HOTBOARD_PLATFORMS} if "{p}" in _u else {}),
+        "single": "" if "{p}" in _u else f"custom{_i + 1}",
+    })
 
 # ── 🔤 每日搜索词（热搜抓取 → 直采 + DeepSeek 改写 → 按账号分发）──
 # 链路：① 本地并发抓各平台热榜（快、免费、原始标题留在日志里可查）
@@ -738,61 +784,148 @@ def _read_pool_cache(max_days=2):
         return [], [], ""
 
 
-def _fetch_hot_pool():
-    """抓各平台热榜 → 去标点 → 剔站点用语 → 按前 6 字去重（同话题多标题只留一条）。
-    只用标准库 urllib（不依赖 requests，容器/本机都能跑）；全挂返回 ([], [])，不抛错。
-
-    返回 (pool, clean_pool)：
-      pool       全部平台的词，打散后给 AI 当素材（多样性优先）
-      clean_pool 只来自 HOTBOARD_CLEAN_PLATFORMS 的词，给「直采」用（实体词优先）"""
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
-    errs = {}
-    stop = threading.Event()     # 一旦撞 429 就停手：这是 IP 级限流，接着打只会更久
-
-    def one(platform):
-        if stop.is_set():
-            return platform, [], "skipped"
-        # 节流放在 worker 里：3 个线程各自隔 0.5~1.1s 才发一个请求，折算约 3 个/秒。
-        # 热榜不需要毫秒级新鲜度，慢十来秒换「不撞 429」值得。
-        time.sleep(random.uniform(0.5, 1.1))
-        try:
-            req = urllib.request.Request(f"{HOTBOARD_API}?type={platform}", headers=headers)
-            with urllib.request.urlopen(req, timeout=8) as r:
-                data = json.loads(r.read().decode("utf-8", "ignore"))
-            lst = data.get("list", [])
-            if not isinstance(lst, list):
-                return platform, [], "bad-payload"
-            words = [HOTBOARD_CLEAN_PATTERN.sub("", str(it.get("title", "")))
-                     for it in lst if isinstance(it, dict)]
-            return platform, words, ""
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                stop.set()           # 别重试、别打剩下的平台
-            return platform, [], f"HTTP {e.code}"
-        except Exception as e:
-            return platform, [], type(e).__name__
-
-    # 白名单平台（豆瓣电影/微信读书/HelloGitHub）是直采唯一的来源，必须排在最前、
-    # 不能被随机打散后截断；其余平台随机取，凑满 HOTBOARD_MAX_PLATFORMS。
+def _pick_platforms():
+    """这次要抓哪些平台：白名单平台（直采唯一来源）必须排在最前、
+    不能被随机打散后截断；其余平台随机取，凑满 HOTBOARD_MAX_PLATFORMS。
+    每轮随机是为了让不同日子喂给 AI 的素材不完全一样。"""
     clean_first = [p for p in HOTBOARD_PLATFORMS if p in HOTBOARD_CLEAN_PLATFORMS]
     others = [p for p in HOTBOARD_PLATFORMS if p not in HOTBOARD_CLEAN_PLATFORMS]
     random.shuffle(others)
-    plats = clean_first + others[: max(0, HOTBOARD_MAX_PLATFORMS - len(clean_first))]
+    return clean_first + others[: max(0, HOTBOARD_MAX_PLATFORMS - len(clean_first))]
 
-    tagged, ok, skipped = [], 0, 0
+
+_HB_TITLE_KEYS = ("title", "word", "title_display", "hot_word", "query", "name")
+
+
+def _hb_walk(node, out, depth=0):
+    """从任意结构的 JSON 里挖标题。各源返回形状差太多（list / data / subjects /
+    Result / cards[].content[].word），递归找「标题字段」最省事，对方改版也不容易挂。
+    深度给到 12：百度热搜是 cards→content→content→word 四层嵌套，6 层不够。"""
+    if depth > 12 or len(out) >= 300:
+        return
+    if isinstance(node, list):
+        for it in node:
+            if isinstance(it, (dict, list)):
+                _hb_walk(it, out, depth + 1)
+    elif isinstance(node, dict):
+        for k in _HB_TITLE_KEYS:
+            v = node.get(k)
+            if isinstance(v, str) and v.strip():
+                out.append(v)
+                return
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                _hb_walk(v, out, depth + 1)
+
+
+def _grab_source(src, tasks, deadline):
+    """按平台并发抓一个源。tasks = [(平台名, 该源的参数)]。
+
+    返回 (got, errs, skipped)：got 是 {平台: [标题]}，errs 是失败原因计数。
+    撞 429 立刻熔断**这一个源**（IP 级限流，重试和继续打只会拉长冷却），
+    外层拿到空结果就换下一个源——这正是多源的意义。"""
+    got, errs = {}, {}
+    skip = [0]
+    stop = threading.Event()
+
+    def one(task):
+        pname, param = task
+        if stop.is_set() or time.time() > deadline:
+            return pname, [], "skipped"
+        # 节流放在 worker 里：3 个线程各自隔 0.35~0.9s 才发一个请求，约 3 个/秒。
+        # 热榜不需要毫秒级新鲜度，慢十来秒换「不撞 429」值得。
+        time.sleep(random.uniform(0.35, 0.9))
+        url = src["tpl"].replace("{p}", param)
+        headers = {"User-Agent": HOTBOARD_UA}
+        if src.get("referer"):
+            headers["Referer"] = src["referer"]
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=HOTBOARD_TIMEOUT) as r:
+                data = json.loads(r.read().decode("utf-8", "ignore"))
+            out = []
+            _hb_walk(data, out)
+            words = [HOTBOARD_CLEAN_PATTERN.sub("", t) for t in out]
+            words = [w for w in words if w]
+            return pname, words, "" if words else "empty"
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                stop.set()        # 别重试、别打这个源剩下的平台，直接换源
+            return pname, [], f"HTTP {e.code}"
+        except Exception as e:
+            return pname, [], type(e).__name__
+
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=HOTBOARD_WORKERS) as ex:
-            for platform, res, err in ex.map(one, plats):
-                if res:
-                    ok += 1
-                    tagged.extend((w, platform in HOTBOARD_CLEAN_PLATFORMS) for w in res)
+            for pname, words, err in ex.map(one, tasks):
+                if words:
+                    got[pname] = words
                 elif err == "skipped":
-                    skipped += 1
+                    skip[0] += 1
                 elif err:
                     errs[err] = errs.get(err, 0) + 1
     except Exception as e:
         logger.warning(f"⚠️ 抓热搜异常：{e}")
+    return got, errs, skip[0]
+
+
+def _err_brief(errs, skipped):
+    if not errs:
+        return f"全部跳过×{skipped}" if skipped else "无返回"
+    detail = "、".join(f"{k}×{v}" for k, v in sorted(errs.items(), key=lambda kv: -kv[1]))
+    return detail + (f"、跳过×{skipped}" if skipped else "")
+
+
+def _fetch_hot_pool():
+    """抓各平台热榜 → 去标点 → 剔站点用语 → 按前 6 字去重（同话题多标题只留一条）。
+    只用标准库 urllib（不依赖 requests，容器/本机都能跑）；全挂返回 ([], [])，不抛错。
+
+    **多源依次尝试**：HOTBOARD_SOURCES 里一个源整体不可用（429 / 证书 / 改版）就换下一个，
+    不再死等 uapis。攒够词且拿到实体词就提前停，不把配额全用光。
+
+    返回 (pool, clean_pool)：
+      pool       全部平台的词，打散后给 AI 当素材（多样性优先）
+      clean_pool 只来自 HOTBOARD_CLEAN_PLATFORMS 的词，给「直采」用（实体词优先）"""
+    plats = _pick_platforms()
+    deadline = time.time() + HOTBOARD_DEADLINE
+    tagged, used, failed, covered = [], [], [], set()
+    clean_n = 0
+
+    for src in HOTBOARD_SOURCES:
+        if src.get("single"):
+            # 单平台源（豆瓣/百度/IT之家/B站/自定义）：平台已被前面的源拿到就跳过
+            if src["single"] in covered:
+                continue
+            tasks = [(src["single"], "")]
+        else:
+            need = [p for p in plats if p in src["platforms"] and p not in covered]
+            if failed:
+                # 前面的源已经挂了 → 这个源把能覆盖的平台都用上，别只挑那一小撮，
+                # 否则 uapis 一挂，备用源只贡献一两个平台的词，池子立刻变薄。
+                extra = [p for p in src["platforms"] if p not in covered and p not in need]
+                random.shuffle(extra)
+                need += extra[: max(0, HOTBOARD_MAX_PLATFORMS - len(need))]
+            if not need:
+                continue
+            tasks = [(p, src["platforms"][p]) for p in need]
+        if time.time() > deadline:
+            failed.append(f"{src['name']}：超总时限未试")
+            break
+
+        got, errs, skipped = _grab_source(src, tasks, deadline)
+        if got:
+            n = sum(len(v) for v in got.values())
+            used.append(f"{src['name']} {len(got)}/{len(tasks)} 平台 {n} 条")
+            for pname, words in got.items():
+                covered.add(pname)
+                tagged.extend((w, pname in HOTBOARD_CLEAN_PLATFORMS) for w in words)
+            clean_n = sum(1 for _w, c in tagged if c)
+        else:
+            failed.append(f"{src['name']} 失效（{_err_brief(errs, skipped)}）")
+            logger.info(f"   ↳ {src['name']} 没拿到词（{_err_brief(errs, skipped)}），换下一个源")
+        # 够了就停：词不贪多，AI 用不了那么多，配额留给下次
+        if len(tagged) >= HOTBOARD_ENOUGH and clean_n >= 3:
+            break
 
     pool, clean, seen, pref = [], [], set(), set()
     for w, is_clean in tagged:
@@ -809,31 +942,26 @@ def _fetch_hot_pool():
     random.shuffle(pool)
     random.shuffle(clean)
 
-    tail = f" → 清洗去重后 {len(pool)} 条（其中实体词平台 {len(clean)} 条可用于直采）"
-    if skipped:
-        tail += f"；撞 429 后跳过 {skipped} 个"
-    if errs:
-        detail = "、".join(f"{k}×{v}" for k, v in sorted(errs.items(), key=lambda kv: -kv[1]))
-        logger.info(f"🔥 热搜池：{ok}/{len(plats)} 个平台有返回（未返回：{detail}）{tail}")
-    else:
-        logger.info(f"🔥 热搜池：{ok}/{len(plats)} 个平台有返回{tail}")
+    if used:
+        logger.info(f"🔥 热搜池：{' → '.join(used)}")
+        logger.info(f"   ↳ 清洗去重后 {len(pool)} 条（其中实体词 {len(clean)} 条可直采）")
+    if failed:
+        logger.info(f"   ↳ 换源记录：{'；'.join(failed)}")
 
     if pool:
         _write_pool_cache(pool, clean)
     else:
         c_pool, c_clean, c_day = _read_pool_cache()
         if c_pool:
-            logger.warning(f"   ↳ 本次一个平台都没返回，改用 {c_day} 抓到的词池"
+            logger.warning(f"   ↳ 所有热榜源都没返回，改用 {c_day} 抓到的词池"
                            f"（{len(c_pool)} 条）：热点不新，但搜索有结果")
-            if "HTTP 429" in errs:
-                logger.warning("   ↳ 热榜接口按出口 IP 限流（429），冷却时间不定；"
-                               "预演/调试别连着跑")
+            logger.warning(f"   ↳ 想把源加到自己的接口：HOTBOARD_APIS='https://你的/api?type={{p}}'")
             return c_pool[:HOTWORDS_MAX_POOL], c_clean[:HOTWORDS_MAX_POOL]
-        if "HTTP 429" in errs:
-            logger.warning("   ↳ 热榜接口限流（HTTP 429）：请求过于频繁，等十几分钟再试；"
-                           "容器和本机共用出口 IP，反复跑预演也会撞上")
+        logger.warning(f"   ↳ {len(HOTBOARD_SOURCES)} 个热榜源全部失败，且没有历史词池："
+                       "脚本会用自带词池，签到不受影响")
+        logger.warning("   ↳ 排查：python tools/hotwords_probe.py --diag 看每个源的状态；"
+                       "也可以加自己的接口 HOTBOARD_APIS='https://你的/api?type={p}'")
     return pool[:HOTWORDS_MAX_POOL], clean[:HOTWORDS_MAX_POOL]
-
 
 _AI_PROMPT = """下面是今天各平台热榜抓到的标题（原始、带媒体腔和站点用语）。
 请为「一个普通用户」生成 {want} 条中文搜索词，模拟他这一天里会搜的东西。

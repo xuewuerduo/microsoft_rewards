@@ -183,40 +183,54 @@ def load_zy():
 
 
 def diagnose(zy):
-    """池子空了才最需要它：到底是 DNS、代理、证书，还是接口 429。
+    """池子空了才最需要它：逐个热榜源看状态码——到底是 DNS、代理、证书，还是 429。
     只连端口 / 读状态码，不调用 AI（不花 token）。"""
     from urllib.parse import urlparse
 
-    print("\n🔍 连通性诊断")
-    host = "uapis.cn"
-    try:
-        addrs = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
-        print(f"  DNS    {host} → {addrs[0][4][0]}（{len(addrs)} 条记录）")
-    except Exception as e:
-        print(f"  DNS    ✗ {type(e).__name__}: {e} → 容器出不了网或 DNS 没配")
+    print("\n🔍 连通性诊断（按优先级逐个源）")
 
     prox = {k: os.getenv(k) for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
                                       "no_proxy", "NO_PROXY") if os.getenv(k)}
     print(f"  代理   {prox if prox else '未设置'}")
 
-    codes = []
-    for plat in ("douban-movie", "ithome", "weibo"):
-        t0 = time.time()
+    codes, alive = {}, []
+    for i, src in enumerate(zy.HOTBOARD_SOURCES, 1):
+        if src.get("single"):
+            pname, param = src["single"], ""
+        elif src["platforms"]:
+            pname, param = next(iter(src["platforms"].items()))
+        else:
+            pname, param = "-", ""
+        label = f"{i}. {src['name']}"
         try:
-            req = urllib.request.Request(
-                f"{zy.HOTBOARD_API}?type={plat}",
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                                       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"})
+            url = src["tpl"].replace("{p}", param)
+            host = urlparse(url).hostname
+            try:
+                socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+            except Exception as e:
+                print(f"  {label:<14} DNS ✗ {type(e).__name__}: {e}")
+                continue
+            headers = {"User-Agent": zy.HOTBOARD_UA}
+            if src.get("referer"):
+                headers["Referer"] = src["referer"]
+            t0 = time.time()
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=10) as r:
                 body = r.read()
-            print(f"  {plat:<13} HTTP {r.status} {len(body)}B {time.time() - t0:.1f}s")
-            print(f"                {body[:120].decode('utf-8', 'ignore')}")
+            out = []
+            try:
+                zy._hb_walk(json.loads(body.decode("utf-8", "ignore")), out)
+            except Exception:
+                pass
+            print(f"  {label:<14} HTTP {r.status} {len(body):>6}B {time.time() - t0:>4.1f}s"
+                  f"  解析出 {len(out)} 条  [{pname}]")
+            if out:
+                alive.append(src["name"])
         except urllib.error.HTTPError as e:
-            codes.append(e.code)
-            msg = e.read()[:160].decode("utf-8", "ignore")
-            print(f"  {plat:<13} HTTP {e.code} {e.reason}（{msg}）")
+            codes[e.code] = codes.get(e.code, 0) + 1
+            print(f"  {label:<14} HTTP {e.code} {e.reason}")
         except Exception as e:
-            print(f"  {plat:<13} ✗ {type(e).__name__}: {e}")
+            print(f"  {label:<14} ✗ {type(e).__name__}: {e}")
 
     if zy.AI_API_KEY:
         try:
@@ -230,16 +244,21 @@ def diagnose(zy):
     else:
         print("  AI     未配置密钥，跳过")
 
+    if alive:
+        print(f"\n  可用源：{'、'.join(alive)} —— 抓取时会自动用它们，不用你指定。")
+    else:
+        print("\n  所有源都没解析出词。")
     if 429 in codes:
-        print("\n  429 = 接口按出口 IP 计数，不是网络坏了。")
-        print("  容器、本机、面板调试共用同一个出口，反复跑预演会持续踩线；")
-        print("  正式任务每天只抓一次，正常不会撞。等十几分钟再跑即可。")
-    elif codes and all(c == 403 for c in codes):
-        print("\n  403 多半是云厂商 WAF/地区限制，换出口或加代理再试。")
+        print("  429 = 该源按出口 IP 计数。uapis / 60s 各自独立计数，"
+              "一个限流不影响另一个；多个都 429 时等十几分钟，或临时换出口。")
+    if codes.get(403):
+        print("  403 多半是云厂商 WAF/地区限制，换出口或加代理再试。")
+    print("  想接自己的接口：环境变量 HOTBOARD_APIS='https://你的/api?type={p}'"
+          "（; 分隔多个，自动排到最后兜底）")
 
 
 def load_pool(minutes, refresh, zy):
-    """抓词池，带分钟级缓存：调比例/账号时不用重复打接口（uapis 会 429 限流）。"""
+    """抓词池，带分钟级缓存：调比例/账号时不用重复打接口（热榜接口会 429 限流）。"""
     if minutes > 0 and not refresh and CACHE.exists():
         try:
             d = json.loads(CACHE.read_text(encoding="utf-8"))
