@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.7"
+__version__ = "1.2.8"
 
 import os
 import re
@@ -559,6 +559,9 @@ HOTBOARD_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 HOTBOARD_CLEAN_PLATFORMS = {
     "douban-movie", "weread", "hellogithub",
 }
+# 必抓平台：直采来源（书影音）+ 掘金。这几个不受「每轮只抓 16 个」的随机截断，
+# 否则 uapis 正常时也可能刚好把掘金摇掉，当天就没有技术圈的热词。
+HOTBOARD_MUST_PLATFORMS = set(HOTBOARD_CLEAN_PLATFORMS) | {"juejin"}
 
 # ── 热榜源：按优先级排列，一个源整体不可用（429 / 证书过期 / 改版）就换下一个 ──
 # 每个源两种形态：
@@ -581,6 +584,14 @@ HOTBOARD_SOURCES = [
     {"name": "豆瓣热门", "single": "douban-movie", "referer": "https://movie.douban.com/",
      "tpl": "https://movie.douban.com/j/search_subjects?type=movie"
             "&tag=%E7%83%AD%E9%97%A8&page_limit=20&page_start=0"},
+    # 掘金：搜索热词接口要客户端签名，拿不到；改抓「分类推荐流」的标题——
+    # 后端/前端/AI/工具 各取一页，就是当天技术圈在聊的东西，和热榜等价。
+    {"name": "掘金", "single": "juejin", "method": "POST", "referer": "https://juejin.cn/",
+     "tpl": "https://api.juejin.cn/recommend_api/v1/article/recommend_cate_feed",
+     "tasks": ["6809637769959178254", "6809637767543259144", "6809637773935378440",
+               "6809637771511070734"],
+     "body": '{"cate_id":"{p}","id_type":2,"client_type":2608,"sort_type":200,'
+             '"cursor":"0","limit":20}'},
     {"name": "百度热搜", "single": "baidu", "referer": "https://top.baidu.com/",
      "tpl": "https://top.baidu.com/api/board?platform=wise&tab=realtime"},
     {"name": "IT之家热榜", "single": "ithome", "referer": "https://www.ithome.com/",
@@ -753,6 +764,22 @@ def _word_ok(w: str) -> bool:
     return True
 
 
+def _material_ok(w: str) -> bool:
+    """「能当 AI 素材」的宽筛：标题可以长一些（掘金/IT之家的技术文章标题
+    普遍 20~30 字，按 20 字上限整条丢掉，AI 就永远看不到技术话题了）。
+    站点用语、乱码、长数字型号仍然剔掉——这些交给 AI 也只会污染词表。
+    注意：放宽的只是「素材」，最终进词表的词仍要过 _direct_ok / _soft_ok。"""
+    w = (w or "").strip()
+    if not (2 <= len(w) <= 32):
+        return False
+    if HOTWORD_JUNK.search(w):
+        return False
+    for d in re.findall(r"\d+", w):
+        if len(d) >= 3 and not re.match(r"^(19|20)\d{2}$", d):
+            return False
+    return True
+
+
 def _pool_cache_path():
     return os.path.join(HOTWORDS_DIR, "pool.json")
 
@@ -785,13 +812,13 @@ def _read_pool_cache(max_days=2):
 
 
 def _pick_platforms():
-    """这次要抓哪些平台：白名单平台（直采唯一来源）必须排在最前、
-    不能被随机打散后截断；其余平台随机取，凑满 HOTBOARD_MAX_PLATFORMS。
-    每轮随机是为了让不同日子喂给 AI 的素材不完全一样。"""
-    clean_first = [p for p in HOTBOARD_PLATFORMS if p in HOTBOARD_CLEAN_PLATFORMS]
-    others = [p for p in HOTBOARD_PLATFORMS if p not in HOTBOARD_CLEAN_PLATFORMS]
+    """这次要抓哪些平台：必抓平台（直采来源 + 掘金）排在最前、不被随机截断；
+    其余平台随机取，凑满 HOTBOARD_MAX_PLATFORMS。每轮随机是为了让不同日子
+    喂给 AI 的素材不完全一样。"""
+    must = [p for p in HOTBOARD_PLATFORMS if p in HOTBOARD_MUST_PLATFORMS]
+    others = [p for p in HOTBOARD_PLATFORMS if p not in HOTBOARD_MUST_PLATFORMS]
     random.shuffle(others)
-    return clean_first + others[: max(0, HOTBOARD_MAX_PLATFORMS - len(clean_first))]
+    return must + others[: max(0, HOTBOARD_MAX_PLATFORMS - len(must))]
 
 
 _HB_TITLE_KEYS = ("title", "word", "title_display", "hot_word", "query", "name")
@@ -839,8 +866,12 @@ def _grab_source(src, tasks, deadline):
         headers = {"User-Agent": HOTBOARD_UA}
         if src.get("referer"):
             headers["Referer"] = src["referer"]
+        body = (src.get("body") or "").replace("{p}", param).encode() or None
+        method = src.get("method", "POST" if body else "GET")
+        if body:
+            headers["Content-Type"] = "application/json"
         try:
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
             with urllib.request.urlopen(req, timeout=HOTBOARD_TIMEOUT) as r:
                 data = json.loads(r.read().decode("utf-8", "ignore"))
             out = []
@@ -859,7 +890,8 @@ def _grab_source(src, tasks, deadline):
         with concurrent.futures.ThreadPoolExecutor(max_workers=HOTBOARD_WORKERS) as ex:
             for pname, words, err in ex.map(one, tasks):
                 if words:
-                    got[pname] = words
+                    # 同一个平台可能对应多个请求（掘金按分类各抓一页），累加而不是覆盖
+                    got.setdefault(pname, []).extend(words)
                 elif err == "skipped":
                     skip[0] += 1
                 elif err:
@@ -891,12 +923,13 @@ def _fetch_hot_pool():
     tagged, used, failed, covered = [], [], [], set()
     clean_n = 0
 
-    for src in HOTBOARD_SOURCES:
+    for idx, src in enumerate(HOTBOARD_SOURCES):
         if src.get("single"):
-            # 单平台源（豆瓣/百度/IT之家/B站/自定义）：平台已被前面的源拿到就跳过
+            # 单平台源（豆瓣/百度/IT之家/B站/掘金/自定义）：平台已被前面的源拿到就跳过
             if src["single"] in covered:
                 continue
-            tasks = [(src["single"], "")]
+            # tasks 为空 = 一次请求；给了 tasks = 同一个平台按参数发多次（掘金按分类各抓一页）
+            tasks = [(src["single"], t) for t in src.get("tasks") or [""]]
         else:
             need = [p for p in plats if p in src["platforms"] and p not in covered]
             if failed:
@@ -915,7 +948,8 @@ def _fetch_hot_pool():
         got, errs, skipped = _grab_source(src, tasks, deadline)
         if got:
             n = sum(len(v) for v in got.values())
-            used.append(f"{src['name']} {len(got)}/{len(tasks)} 平台 {n} 条")
+            unit = f"{len(tasks)} 请求" if src.get("tasks") else f"{len(got)}/{len(tasks)} 平台"
+            used.append(f"{src['name']} {unit} {n} 条")
             for pname, words in got.items():
                 covered.add(pname)
                 tagged.extend((w, pname in HOTBOARD_CLEAN_PLATFORMS) for w in words)
@@ -923,13 +957,21 @@ def _fetch_hot_pool():
         else:
             failed.append(f"{src['name']} 失效（{_err_brief(errs, skipped)}）")
             logger.info(f"   ↳ {src['name']} 没拿到词（{_err_brief(errs, skipped)}），换下一个源")
-        # 够了就停：词不贪多，AI 用不了那么多，配额留给下次
-        if len(tagged) >= HOTBOARD_ENOUGH and clean_n >= 3:
+        # 够了就停：词不贪多，AI 用不了那么多，配额留给下次。
+        # 但「后面的源还能拿到的必抓平台」还没到手时不能停——否则掘金会被提前跳过。
+        rest = HOTBOARD_SOURCES[idx + 1:]
+        missing_must = [p for p in HOTBOARD_MUST_PLATFORMS
+                        if p not in covered
+                        and any(p == s.get("single") or p in (s.get("platforms") or {})
+                                for s in rest)]
+        if len(tagged) >= HOTBOARD_ENOUGH and clean_n >= 3 and not missing_must:
             break
 
     pool, clean, seen, pref = [], [], set(), set()
     for w, is_clean in tagged:
-        if not _word_ok(w) or w in seen:
+        if not _material_ok(w) or (is_clean and not _word_ok(w)):
+            continue
+        if w in seen:
             continue
         key = w[:6]
         if key in pref:          # 同一话题在多个平台的不同标题，只留一条
@@ -947,6 +989,9 @@ def _fetch_hot_pool():
         logger.info(f"   ↳ 清洗去重后 {len(pool)} 条（其中实体词 {len(clean)} 条可直采）")
     if failed:
         logger.info(f"   ↳ 换源记录：{'；'.join(failed)}")
+    if "juejin" not in covered:
+        logger.info("   ↳ 今天没取到稀土掘金（uapis/60s 限流、掘金直连也没成），"
+                    "词会偏生活/影视，不影响签到")
 
     if pool:
         _write_pool_cache(pool, clean)
@@ -1235,7 +1280,15 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
         # 第四档：干净词实在凑不够才用未过滤的热搜词。签到比词好看重要，
         # 但会用 meta["loose_words"] 标出多少条走了这一档，日志里能看到。
         short = max(0, need - len(extra))
-        tier4 = [w for w in pool if w not in taken][:short] if short else []
+        # 先短后长：pool 里现在有掘金那种 20~30 字的技术标题（给 AI 当素材没问题，
+        # 直接当搜索词就太长），所以兜底只先取 20 字以内的，实在不够才放宽。
+        if short:
+            cand4 = [w for w in pool if w not in taken and len(w) <= 20]
+            if len(cand4) < short:
+                cand4 += [w for w in pool if w not in taken and len(w) > 20]
+            tier4 = cand4[:short]
+        else:
+            tier4 = []
         meta["loose_words"] = len(tier4)
         extra = (extra + tier4)[:need]
         if extra:

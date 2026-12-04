@@ -195,40 +195,38 @@ def diagnose(zy):
 
     codes, alive = {}, []
     for i, src in enumerate(zy.HOTBOARD_SOURCES, 1):
+        # 直接复用抓取函数：它会自己处理 GET/POST、body、Referer，
+        # 也就能把掘金（POST 分类流）和别的源放在同一张表里测
         if src.get("single"):
-            pname, param = src["single"], ""
-        elif src["platforms"]:
-            pname, param = next(iter(src["platforms"].items()))
+            tasks = [(src["single"], (src.get("tasks") or [""])[0])]
+        elif src.get("platforms"):
+            pname = next(iter(src["platforms"]))
+            tasks = [(pname, src["platforms"][pname])]
         else:
-            pname, param = "-", ""
+            print(f"  {i}. {src['name']:<12} 跳过（没有平台映射）")
+            continue
         label = f"{i}. {src['name']}"
         try:
-            url = src["tpl"].replace("{p}", param)
+            url = src["tpl"].replace("{p}", tasks[0][1])
             host = urlparse(url).hostname
             try:
                 socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
             except Exception as e:
                 print(f"  {label:<14} DNS ✗ {type(e).__name__}: {e}")
                 continue
-            headers = {"User-Agent": zy.HOTBOARD_UA}
-            if src.get("referer"):
-                headers["Referer"] = src["referer"]
             t0 = time.time()
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=10) as r:
-                body = r.read()
-            out = []
-            try:
-                zy._hb_walk(json.loads(body.decode("utf-8", "ignore")), out)
-            except Exception:
-                pass
-            print(f"  {label:<14} HTTP {r.status} {len(body):>6}B {time.time() - t0:>4.1f}s"
-                  f"  解析出 {len(out)} 条  [{pname}]")
-            if out:
+            got, errs, skipped = zy._grab_source(src, tasks, time.time() + 20)
+            words = [w for v in got.values() for w in v]
+            if words:
+                print(f"  {label:<14} OK   {time.time() - t0:>4.1f}s"
+                      f"  解析出 {len(words):>3} 条  [{tasks[0][0]}]")
                 alive.append(src["name"])
-        except urllib.error.HTTPError as e:
-            codes[e.code] = codes.get(e.code, 0) + 1
-            print(f"  {label:<14} HTTP {e.code} {e.reason}")
+            else:
+                brief = zy._err_brief(errs, skipped)
+                print(f"  {label:<14} ✗    {time.time() - t0:>4.1f}s  {brief}")
+                for k, v in errs.items():
+                    if k.startswith("HTTP "):
+                        codes[int(k[5:])] = codes.get(int(k[5:]), 0) + v
         except Exception as e:
             print(f"  {label:<14} ✗ {type(e).__name__}: {e}")
 
