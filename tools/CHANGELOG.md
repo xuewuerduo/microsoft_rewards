@@ -15,6 +15,34 @@
 
 ---
 
+## v1.2.18 · 2026-12-05（仅 zy.py + tools/hotwords_probe.py：AI_CONFIG 带下划线的键读不到 + 预演新增环境变量报告）
+
+> `tools/zy.py` 1.2.17 → **1.2.18**（6680 行 / `5cb90362`）；`tools/hotwords_probe.py` 1.0.15 → **1.0.16**（847 行 / `0e37b7cf`）。
+> 脚本本体 `microsoft-rewards.user.js` 没动，仍是 1.2.3。
+
+- **改了什么**：
+  1. 修 zy.py：`AI_CONFIG` 里写 **`max_tokens` / `feed_n` / `direct_ratio` / `retry_tokens`**
+     这四个带下划线的键之前会被**静默忽略**，永远用默认值（4000 / 90 / 0.2 / 8192）。
+     根因：AI_CONFIG 的键在解析时先归一成无下划线（`max_tokens`→`maxtokens`），
+     而 `_ai_get` 拿带下划线的原始键去查，查不到也不报错。
+     现在归一后的键再兜底查一次，四个键都能生效。写法两种都认：
+     `"max_tokens": 5000` 和 `"maxtokens": 5000` 等价。
+  2. hotwords_probe.py 头部新增一块**环境变量报告**：AI_CONFIG 从哪来的
+     （参数 / 文件 / 环境变量）、每个配置项的生效值和读取来源
+     （enable / temperature / timeout / words_per_account / max_tokens / feed_n /
+     direct_ratio / direct_len），以及 AI_API_KEY、BING_ACCOUNTS 单项环境变量设没设。
+     `--diag` 诊断模式也打这块。环境变量 AI_CONFIG 被更高优先级的配置文件盖住时会提示。
+- **为什么改**：线上想调 max_tokens / feed_n 调不动——不是没生效的错觉，是真读不到；
+  另外面板配置了 platforms 之后没法一眼确认「环境变量读没读到、读到的是不是这份」。
+- **影响文件**：`tools/zy.py`（`_ai_get` 多一次归一键兜底查找，约 +4 行）、
+  `tools/hotwords_probe.py`（新增 `_source_of` / `env_report`，头部接线，约 +58 行）。
+- **怎么验证**：面板重跑预演，头部应出现 `AI_CONFIG 来源：环境变量 AI_CONFIG` 和
+  每项的 `← AI_CONFIG.xxx` 标注；把 AI_CONFIG 里 `temperature` 改成 0.8，
+  报告应显示 `temperature = 0.8 ← AI_CONFIG.temperature`。
+  旧键名不受影响：`words_per_account` / `api_key` / `base_url` 本来就能读到。
+
+---
+
 ## v1.2.17 · 2026-12-05（仅 zy.py + tools/hotwords_probe.py：platforms 平台分块 + 平台名称）
 
 > `tools/zy.py` 1.2.16 → **1.2.17**（6675 行 / `f8c88745`）；`tools/hotwords_probe.py` 1.0.14 → **1.0.15**（789 行 / `eb59e636`）。

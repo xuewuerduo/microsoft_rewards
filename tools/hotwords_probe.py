@@ -26,6 +26,10 @@ AI 配置的读法与 zy.py / 面板完全一致（同一个 AI_CONFIG），命�
     4. ~/.wrjf/ai-config.json
     5. 环境变量 AI_CONFIG                面板 / 容器用的那套
 
+v1.0.16 起头部多打一块「AI_CONFIG 来源 + 每个配置项的生效值和读取来源」
+（enable / temperature / timeout / words_per_account / max_tokens / feed_n /
+direct_ratio / direct_len），专门用来验证环境变量有没有被读到、读到的是哪份。
+
 文件内容与面板一致，最少只要一个 key：
     {"api_key":"sk-xxx","base_url":"https://api.deepseek.com","model":"deepseek-chat",
      "temperature":0.95,"timeout":60,"words_per_account":60,"direct_ratio":0.2}
@@ -49,7 +53,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.15"
+PROBE_VERSION = "1.0.16"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -153,6 +157,57 @@ def use_only_model(zy, model, base_url=None, api_key=None):
             "base_url": (base_url or zy.AI_BASE_URL).rstrip("/"),
             "api_key": api_key or zy.AI_API_KEY,
         }]
+
+
+def _source_of(zy, conf, conf_key, env_name):
+    """复刻 zy._ai_get 的取值优先级（AI_CONFIG > 单项环境变量 > 默认），
+    只用来标注「生效值是从哪读的」，判断逻辑以 zy.py 里那份为准。
+    查 AI_CONFIG 里的键也要按归一后的键再查一次，和引擎的读法保持一致。
+    旧引擎可能没有 _ai_norm_key，兜底一个等价的简版归一。"""
+    norm = getattr(zy, "_ai_norm_key", None)
+    if norm is None:
+        norm = lambda k: str(k).strip().lower().replace("_", "").replace("-", "")
+    v = conf.get(conf_key)
+    if v is None:
+        v = conf.get(norm(conf_key))
+    if v is not None and str(v).strip() != "":
+        return f"AI_CONFIG.{conf_key}"
+    if (os.getenv(env_name) or "").strip():
+        return env_name
+    return "内置默认"
+
+
+def env_report(zy, src, ratio_note=""):
+    """把每个配置项的「生效值 + 从哪读的」整块摆出来，专门回答
+    「环境变量到底读没读到」「AI_CONFIG 是不是面板那份」这类问题。"""
+    conf = getattr(zy, "_AI_CONF", {})
+    items = [
+        ("enable(出词开关)", zy.AI_HOTWORDS_ENABLE,
+         _source_of(zy, conf, "enable", "AI_HOTWORDS_ENABLE")),
+        ("temperature", zy.AI_TEMPERATURE,
+         _source_of(zy, conf, "temperature", "AI_TEMPERATURE")),
+        ("timeout", f"{getattr(zy, 'AI_TIMEOUT', '?')}s",
+         _source_of(zy, conf, "timeout", "AI_TIMEOUT")),
+        ("words_per_account", zy.AI_WORDS_PER_ACCOUNT,
+         _source_of(zy, conf, "words_per_account", "AI_WORDS_PER_ACCOUNT")),
+        ("max_tokens", getattr(zy, "AI_MAX_TOKENS", "?"),
+         _source_of(zy, conf, "max_tokens", "AI_MAX_TOKENS")),
+        ("feed_n", getattr(zy, "AI_FEED_N", "?（旧引擎）"),
+         _source_of(zy, conf, "feed_n", "AI_FEED_N")),
+        ("direct_ratio", zy.HOTWORD_DIRECT_RATIO,
+         _source_of(zy, conf, "direct_ratio", "HOTWORD_DIRECT_RATIO") + ratio_note),
+        ("direct_len", f"{zy.HOTWORD_DIRECT_MINLEN}~{zy.HOTWORD_DIRECT_MAXLEN}字",
+         "环境变量" if (os.getenv("HOTWORD_DIRECT_MINLEN") or
+                        os.getenv("HOTWORD_DIRECT_MAXLEN")) else "内置默认"),
+    ]
+    print(f" AI_CONFIG 来源：{src or '未配置'}"
+          + ("（本次整体配置就是这个来源）" if src == "环境变量 AI_CONFIG" else ""))
+    if os.getenv("AI_CONFIG") and src and src != "环境变量 AI_CONFIG":
+        print(f"        ⚠️ 环境变量 AI_CONFIG 也存在，但本次被更高优先级的 {src} 盖住了")
+    print(f"        单项环境变量：AI_API_KEY={'设了' if os.getenv('AI_API_KEY') else '未设'}"
+          f"  BING_ACCOUNTS={'设了' if os.getenv('BING_ACCOUNTS') else '未设'}")
+    for name, val, from_ in items:
+        print(f"        {_pad(name, 18)} = {val}   ← {from_}")
 
 
 def chain_desc(zy):
@@ -566,6 +621,7 @@ def main():
         line("═")
         print(f" 连通性诊断（不生成词） · {time.strftime('%Y-%m-%d %H:%M:%S')}")
         line("═")
+        env_report(zy, src)
         diagnose(zy)
         return 0
 
@@ -597,6 +653,8 @@ def main():
     line("═")
     print(f" 配置   每号 {per} 条 = AI {per - n_direct} + 直采 {n_direct}"
           f"（直采比例 {zy.HOTWORD_DIRECT_RATIO:.2f}）")
+    env_report(zy, src,
+               "（来自 --ratio 参数）" if a.ratio is not None else "")
     print(f" 引擎   {engine} v{getattr(zy, '__version__', '?')} · 预演 v{PROBE_VERSION}")
     # 最常见的踩坑：预演已经换成新版，面板里那份引擎还是旧的，于是这轮所有新开关
     # 都没生效（flash 的关思考、feed_n、直采 5~10 字），跑出来的结论也就不作数。

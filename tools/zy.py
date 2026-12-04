@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.17"
+__version__ = "1.2.18"
 
 import os
 import re
@@ -655,8 +655,13 @@ def _ai_conf():
 
 def _ai_get(conf, key, env, default, cast=str, lo=None, hi=None):
     """取值优先级：AI_CONFIG > 单项环境变量 > 内置默认。
-    两处都配了且不一致时打一行提示，避免「改了没生效」这种排查黑洞。"""
-    v_conf, v_env = conf.get(key), os.getenv(env)
+    两处都配了且不一致时打一行提示，避免「改了没生效」这种排查黑洞。
+    conf 的键已过 _ai_norm_key（去下划线），所以除了原始键再查一次归一后的键，
+    否则 max_tokens / feed_n / direct_ratio 这类带下划线的键会静默落回默认值。"""
+    v_conf = conf.get(key)
+    if v_conf is None:
+        v_conf = conf.get(_ai_norm_key(key))
+    v_env = os.getenv(env)
     if v_conf is not None and str(v_conf).strip() != "":
         if v_env is not None and str(v_env).strip() and str(v_env).strip() != str(v_conf).strip():
             logger.warning(f"⚠️ {env}={v_env} 与 AI_CONFIG.{key}={v_conf} 冲突，以 AI_CONFIG 为准")
