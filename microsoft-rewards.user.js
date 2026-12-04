@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.2.0
+// @version      1.2.1
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -388,8 +388,11 @@ const __scBgKeepAlive = (function() {
                失败不写，下一轮继续逐级降级重试。 */
             cache: {
                 list: Array.isArray(_hotPersist.cache.list) ? _hotPersist.cache.list : [],
-                source: String(_hotPersist.cache.source || ""),      // uapis / api
+                source: String(_hotPersist.cache.source || ""),      // uapis / api / container
                 apiName: String(_hotPersist.cache.apiName || ""),    // 落到 api 时具体是哪个站点
+                /* true = 这批词是 zy.py 按账号生成、经 47831 下发的当日词池。
+                   它每账号只有几十条，不能拿「≥ MIN(100)」当复用条件，否则每轮都重抓一遍。 */
+                fromContainer: !!_hotPersist.cache.fromContainer,
                 at: Number(_hotPersist.cache.at) || 0,
                 failAt: Number(_hotPersist.cache.failAt) || 0,       // 三级全挂时间点，3 分钟静默退避
                 date: Number(_hotPersist.cache.date) || 0,           // 词池是哪天拉的：当天复用、跨天重拉
@@ -1970,6 +1973,9 @@ const __scBgKeepAlive = (function() {
            脚本自己那份 Config.winTime 只是「脱离容器单独用」时的兜底。
            0 = 没拿到 → 完全按面板 winTime 走，行为与以前一致。 */
         runUntil: 0,
+        /* 认领端口时从端口表拿到的账号名（如 long）；容器按这个名字下发当日搜索词。
+           存 GM 是因为 @crontab 每轮都是新上下文，内存名不能跨轮活。 */
+        accountName: (() => { try { return String(GM_getValue("Config.accountName", "") || ""); } catch (_) { return ""; } })(),
         /* 认领日志节流：映射稳定后别每轮刷屏，只在「首次 / 映射变化」时打一条；
            失败类按天去重。存 GM 而不是内存，因为 @crontab 每轮都是新后台上下文。 */
         _today() {
@@ -2022,6 +2028,41 @@ const __scBgKeepAlive = (function() {
             const now = Date.now();
             this.runUntil = (v > now - 60000 && v < now + 26 * 3600 * 1000) ? v : 0;
         },
+        /* 取 zy.py 为自己这个账号生成的当日搜索词（/zy-hotwords.json?name=<账号>）。
+           容器侧链路：抓各平台热榜 → AI 改写（失败用热搜词兜底）→ 每账号一个文件。
+           拿不到（脱离容器单独用 / 还没生成 / 版本旧的 zy.py）就返回 null，
+           调用方照旧走 uapis 三级链，行为与以前一致。 */
+        async fetchContainerWords() {
+            /* 没和 zy.py 打通（脱离容器单独用 / 端口表还没发布）就别白等 6 个端口：
+               一次 6×2s 的超时对每轮都是净损耗，而这种情况本来也拿不到词。 */
+            if (!this._fromTable && !this.accountName) return null;
+            const name = this.accountName || "";
+            const q = name ? ("?name=" + encodeURIComponent(name)) : "";
+            for (const base of PORT_TABLE_URLS) {
+                const url = base.replace("zy-ports.json", "zy-hotwords.json") + q;
+                try {
+                    const r = await Utils.xhrFull({ url: url, timeout: 2000, cookie: false });
+                    const txt = String((r && r.text) || "");
+                    if (!txt.trim()) continue;
+                    const j = JSON.parse(txt);
+                    const arr = (j && (j.data || j.list)) || [];
+                    if (!Array.isArray(arr)) continue;
+                    const words = [];
+                    for (const it of arr) {
+                        const t = String((it && (it.title || it.name)) || (typeof it === "string" ? it : "")).trim();
+                        if (t) words.push(t);
+                    }
+                    if (words.length < 20) continue;      // 太少当没拿到，避免半截词池
+                    return {
+                        words: words,
+                        source: String(j.source || ""),
+                        name: String(j.name || ""),
+                        date: String(j.date || ""),
+                    };
+                } catch (_) { /* 换下一个端口 */ }
+            }
+            return null;
+        },
         /* 只在「按面板配置本来不该跑」时才现抓一次，避免脱离容器单独用时
            每次唤醒都白等 6 个端口的超时。 */
         async syncWindow() {
@@ -2063,6 +2104,9 @@ const __scBgKeepAlive = (function() {
                 return 0;
             }
             if (!mine.port) return 0;
+            /* 记住自己是谁：容器按「账号名」下发当日搜索词，认领到端口的同时就知道了名字 */
+            this.accountName = mine.name;
+            try { GM_setValue("Config.accountName", mine.name); } catch (_) {}
             if (CDP.PORT !== mine.port) {
                 CDP.PORT = mine.port;
                 /* 端口变了：旧的探测结果与开页缓存全部作废 */
@@ -6819,6 +6863,7 @@ const __scBgKeepAlive = (function() {
                 cache.list = [];
                 cache.source = "";
                 cache.apiName = "";
+                cache.fromContainer = false;
                 cache.at = 0;
                 cache.failAt = 0;
                 cache.date = 0;
@@ -6831,10 +6876,38 @@ const __scBgKeepAlive = (function() {
                注意：只有「确实从接口拿到词」才会记 date（见本函数末尾），全挂+随机补足的那次不记，
                留给下一轮再试真接口。 */
             const today = Utils.getTodayNum();
-            if (cache.date === today && Array.isArray(cache.list) && cache.list.length >= MIN) {
-                Utils.log("🔥", `复用今日热搜词：${cache.list.length} 条（当天首轮已拉取，本轮不再请求接口）`);
+            const enough = cache.fromContainer
+                ? (Array.isArray(cache.list) && cache.list.length >= 20)
+                : (Array.isArray(cache.list) && cache.list.length >= MIN);
+            if (cache.date === today && enough) {
+                Utils.log("🔥", `复用今日搜索词：${cache.list.length} 条`
+                    + (cache.fromContainer ? `（容器下发，${cache.apiName || "zy.py"}）` : "（当天首轮已拉取，本轮不再请求接口）"));
                 return;
             }
+
+            /* ① 容器当日词池（zy.py：抓热榜 → AI 改写 → 按账号分发）。
+               命中就不再打十几个热搜接口：更快、更稳，而且每个账号的词不同。
+               拿不到（脱离容器 / zy.py 版本旧 / 当天没生成）就往下走原来的三级链。 */
+            try {
+                const cw = await PortResolver.fetchContainerWords();
+                if (cw && Array.isArray(cw.words) && cw.words.length >= 20) {
+                    cache.list = cw.words.slice();
+                    cache.source = cw.source ? ("container:" + cw.source) : "container";
+                    cache.apiName = "zy-hotwords";
+                    cache.fromContainer = true;
+                    cache.at = Date.now();
+                    cache.failAt = 0;
+                    cache.date = today;        // 容器词池本身就是当日生成，直接按今天复用
+                    this.saveHotCache();
+                    const want = String(cw.name || "");
+                    const mineName = String(PortResolver.accountName || "");
+                    const mismatch = want && mineName && want !== mineName;
+                    Utils.log("🔥", `使用容器搜索词：${cw.words.length} 条`
+                        + `（${mismatch ? `⚠️ 没拿到本账号的，用的是 ${want} 的兜底池` : `账号 ${want || "?"}`}`
+                        + `，来源 ${cw.source === "ai" ? "AI 生成" : cw.source === "hotboard" ? "热搜兜底" : (cw.source || "?")}）`);
+                    return;
+                }
+            } catch (_) { /* 容器不可用，走原链路 */ }
             const seen = new Set();
             const usedPlatforms = new Set();   // 平台去重：跨 uapis / 二级源共享，已取的平台不再取
             const pool = [];
@@ -6883,6 +6956,7 @@ const __scBgKeepAlive = (function() {
             cache.list = pool.sort(() => Math.random() - 0.5);
             cache.source = srcTags.length ? "mixed" : "";
             cache.apiName = srcTags.join(" ");
+            cache.fromContainer = false;      // 这批是自己抓的，别让下一轮误判成容器词池
             cache.at = Date.now();
             cache.failAt = 0;
             /* 只有拿到真接口词（uapis / 二级源）才记日期、完成「一天一次」；

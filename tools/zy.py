@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.1.9"
+__version__ = "1.2.0"
 
 import os
 import re
@@ -215,7 +215,7 @@ import shlex
 import sqlite3
 import logging
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 from datetime import datetime, timedelta
 
 # ==============================
@@ -371,6 +371,8 @@ _PORT_MAP = {}
 _RUN_UNTIL_MS = 0
 _PORT_MAP_TEXT = ""
 _PORT_MAP_LOCK = threading.Lock()
+# 账号名 → 该账号当日搜索词文件内容（JSON 文本）；"_default" 是取不到账号名时的兜底
+_HOTWORDS_TEXT = {"_default": ""}
 
 
 class _PlanHandler(http.server.BaseHTTPRequestHandler):
@@ -385,6 +387,11 @@ class _PlanHandler(http.server.BaseHTTPRequestHandler):
             body = (_PLAN_HTTP_TEXT or "").encode("utf-8")
         elif path in ("/zy-ports.json", "/zy-ports"):
             body = (_PORT_MAP_TEXT or "").encode("utf-8")
+        elif path in ("/zy-hotwords.json", "/zy-hotwords"):
+            # ?name=<账号名>：脚本猫认领到自己的账号后按名字取词，取不到给兜底池
+            q = parse_qs(urlparse(self.path or "").query)
+            name = (q.get("name") or [""])[0].strip()
+            body = (_HOTWORDS_TEXT.get(name) or _HOTWORDS_TEXT.get("_default") or "").encode("utf-8")
         else:
             self.send_error(404, "Not Found")
             return
@@ -534,6 +541,29 @@ HOTBOARD_PLATFORMS = [
 ]
 HOTBOARD_CLEAN_PATTERN = re.compile(r'[^\u4e00-\u9fa5a-zA-Z0-9]')
 
+# ── 🔤 每日搜索词（热搜抓取 → DeepSeek 改写 → 按账号分发）──
+# 链路：① 本地并发抓各平台热榜（快、免费、原始标题留在日志里可查）
+#       ② 交给 AI 做「挑 + 改」：剔梗词/灾难新闻、压长短标题、按话题链拼追问
+#       ③ AI 失败/没额度/超时 → 直接拿清洗后的热搜词兜底，签到不受影响
+# 多账号：各账号的词允许重叠，但集合不能完全相同（避免两号搜出同一批词）。
+AI_HOTWORDS_ENABLE = os.getenv("AI_HOTWORDS_ENABLE", "1").strip().lower() not in ("0", "false", "no", "off")
+AI_API_KEY = os.getenv("AI_API_KEY", "").strip()          # DeepSeek 官方 key（面板环境变量注入）
+AI_BASE_URL = os.getenv("AI_BASE_URL", "https://api.deepseek.com").rstrip("/")
+AI_MODEL = os.getenv("AI_MODEL", "deepseek-chat")
+AI_TIMEOUT = max(10, int(os.getenv("AI_TIMEOUT", "60") or 60))   # 生成上百条要十几秒，别设太短
+AI_TEMPERATURE = float(os.getenv("AI_TEMPERATURE", "0.95") or 0.95)
+AI_WORDS_PER_ACCOUNT = max(20, min(200, int(os.getenv("AI_WORDS_PER_ACCOUNT", "60") or 60)))
+HOTWORDS_DIR = os.getenv("HOTWORDS_DIR", "/app/data/hotwords")      # 每账号一个文件
+HOTWORDS_SERVED_DIR = os.getenv("HOTWORDS_SERVED_DIR", "/usr/share/novnc")  # noVNC 静态兜底路径
+HOTWORDS_MAX_POOL = max(60, int(os.getenv("HOTWORDS_MAX_POOL", "320") or 320))
+HOTWORDS_REUSE_DAY = os.getenv("HOTWORDS_REUSE_DAY", "1").strip().lower() not in ("0", "false", "no", "off")
+# 明显不是人搜的东西：版本号、连续数字、下载站/工具站用语
+HOTWORD_JUNK = re.compile(
+    r"[vV]\d{2,}"
+    r"|(下载|破解|绿色版|破解版|官网|网址|入口|安装包|源码|注册机|激活码|序列号|客服"
+    r"|免费版|在线生成|生成器|输入法|编辑器|播放器|加速器|客户端|教程下载)"
+)
+
 
 def get_env(name: str, default):
     """读取朱雀面板环境变量（面板变量已注入任务进程环境）"""
@@ -557,59 +587,277 @@ def load_accounts():
         raise ValueError(f"BING_ACCOUNTS 格式错误: {e}")
 
 
-def generate_hotboard():
-    """启动前先获取热搜词写入文件（供「脚本猫-微软积分商城签到脚本」读取；失败不影响任务）"""
-    if not GENERATE_HOTBOARD:
-        return
-    logger.info("🔥 正在获取热搜词...")
+# ==============================
+# 🔤 每日搜索词：热搜抓取 → AI 改写 → 按账号分发
+# ==============================
+
+def _word_ok(w: str) -> bool:
+    """一条搜索词能不能用：长度 2~20、无站点用语、无连续数字（年份除外）"""
+    w = (w or "").strip()
+    if not (2 <= len(w) <= 20):
+        return False
+    if HOTWORD_JUNK.search(w):
+        return False
+    for d in re.findall(r"\d+", w):
+        if len(d) >= 3 and not re.match(r"^(19|20)\d{2}$", d):
+            return False
+    return True
+
+
+def _fetch_hot_pool():
+    """并发抓各平台热榜 → 去标点 → 剔站点用语 → 按前 6 字去重（同话题多标题只留一条）。
+    只用标准库 urllib（不依赖 requests，容器/本机都能跑）；全挂返回 []，不抛错。"""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
+
+    def one(platform):
+        try:
+            req = urllib.request.Request(f"{HOTBOARD_API}?type={platform}", headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as r:
+                data = json.loads(r.read().decode("utf-8", "ignore"))
+            lst = data.get("list", [])
+            if not isinstance(lst, list):
+                return []
+            return [HOTBOARD_CLEAN_PATTERN.sub("", str(it.get("title", ""))) for it in lst]
+        except Exception:
+            return []
+
+    plats = list(HOTBOARD_PLATFORMS)
+    random.shuffle(plats)
+    titles, ok = [], 0
     try:
-        import requests
-    except ImportError:
-        logger.warning("⚠️ 未安装 requests 库，跳过热搜词获取")
-        return
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
-    seen = set()
-    entries = []
-    for platform in HOTBOARD_PLATFORMS:
-        try:
-            resp = requests.get(f"{HOTBOARD_API}?type={platform}", headers=headers, timeout=10)
-            resp.raise_for_status()
-            hot_list = resp.json().get("list", [])
-            if not isinstance(hot_list, list):
-                continue
-            for item in hot_list:
-                raw = str(item.get("title", "")).strip()
-                if not raw:
-                    continue
-                cleaned = HOTBOARD_CLEAN_PATTERN.sub('', raw)
-                if 2 <= len(cleaned) <= 20 and cleaned not in seen:
-                    seen.add(cleaned)
-                    entries.append({"title": cleaned})
-        except Exception as e:
-            logger.warning(f"  ⚠️ 跳过 {platform}: {e}")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for res in ex.map(one, plats):
+                if res:
+                    ok += 1
+                    titles.extend(res)
+    except Exception as e:
+        logger.warning(f"⚠️ 抓热搜异常：{e}")
+
+    pool, seen, pref = [], set(), set()
+    for w in titles:
+        if not _word_ok(w) or w in seen:
             continue
-    random.shuffle(entries)
-    output = {
-        "msg": "请求成功",
-        "code": 200,
-        "data": entries,
-        "timestamp": int(time.time() * 1000),
+        key = w[:6]
+        if key in pref:          # 同一话题在多个平台的不同标题，只留一条
+            continue
+        seen.add(w)
+        pref.add(key)
+        pool.append(w)
+    random.shuffle(pool)
+    logger.info(f"🔥 热搜池：{ok}/{len(plats)} 个平台有返回 → 清洗去重后 {len(pool)} 条")
+    return pool[:HOTWORDS_MAX_POOL]
+
+
+_AI_PROMPT = """下面是今天各平台热榜抓到的标题（原始、带媒体腔和站点用语）。
+请为「一个普通用户」生成 {want} 条中文搜索词，模拟他这一天里会搜的东西。
+
+规则：
+1. 每条 2–18 个汉字，可用空格分词；不要标点、书名号、引号、表情
+2. 长短分布：约 40% 2–6 字，45% 7–12 字，15% 13–18 字
+3. 话题必须来自下面标题里出现过的主题，可以合理泛化，但不要编造不存在的地名、型号、人名、机构
+4. 剔除站点用语和版本号（下载、破解、官网、生成器、输入法、客服、v01350 这类）
+5. 剔除「没有可搜实体」的梗词（如"懦夫""八仙""突如其来的"），真人不会搜这种
+6. 剔除灾难、死亡、事故类负面话题（普通人不会主动搜这些）
+7. 每 2–3 条构成一个话题链：第 1 条是主题词，后面是围绕它的自然追问
+   例：空气炸锅 → 空气炸锅 薯条 几分钟 → 空气炸锅怎么清洗
+8. 像人打字：允许口语（咋、能不能、值不值、是不是），不要每条都写成"XX是什么"
+9. 一行一条，不要编号、不要分类标题、不要任何解释
+
+今天的标题：
+{titles}"""
+
+
+def _ai_hotwords(pool, want):
+    """调 DeepSeek 生成搜索词，返回 (words, usage)。失败由调用方兜底。
+    只用标准库 urllib；非 200 直接抛 RuntimeError（错误信息带响应正文前 160 字）。"""
+    sample = pool[:90]           # 只喂 90 条：省 token，也避免长尾垃圾把模型带偏
+    titles = "\n".join(f"{i}. {w}" for i, w in enumerate(sample, 1))
+    body = {
+        "model": AI_MODEL,
+        "messages": [{"role": "user",
+                      "content": _AI_PROMPT.format(want=want, titles=titles)}],
+        "temperature": AI_TEMPERATURE,
+        "max_tokens": max(900, want * 14),
+        "stream": False,
     }
-    # noVNC 的 websockify 以 --web=/usr/share/novnc 提供静态文件，
-    # 浏览器脚本只能经 http://<主机>:8080/hotboard_all.json 拉到（写 /opt/novnc 不对外可见），
-    # 故双写：保留原配置路径 + 写到实际 web 根。
-    served = "/usr/share/novnc/hotboard_all.json"
-    paths = [HOTBOARD_OUTPUT]
-    if served not in paths:
-        paths.append(served)
-    for p in paths:
+    req = urllib.request.Request(
+        f"{AI_BASE_URL}/chat/completions",
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Bearer {AI_API_KEY}",
+                 "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=AI_TIMEOUT) as r:
+            raw = r.read().decode("utf-8", "ignore")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"HTTP {e.code} {str(e.read()[:160])}") from None
+    data = json.loads(raw)
+    text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    usage = data.get("usage") or {}
+    words, seen = [], set()
+    for line in text.splitlines():
+        w = re.sub(r"^\s*\d+\s*[\.、\)]\s*", "", line)      # 顺手剥掉「1. 」
+        w = re.sub(r"^[\-\*\s]+", "", w).strip()
+        if not w or w in seen or not _word_ok(w):
+            continue
+        seen.add(w)
+        words.append(w)
+    return words, usage
+
+
+def _distribute(words, n_accounts, per):
+    """给每个账号分一组：允许重叠，但集合不能完全相同（避免多号搜出同一批词）。"""
+    if not words:
+        return [[] for _ in range(n_accounts)]
+    out, seen_sets = [], []
+    k = min(per, len(words))
+    for _ in range(n_accounts):
+        pick = random.sample(words, k)
+        for _try in range(8):
+            if not any(set(pick) == s for s in seen_sets):
+                break
+            pick = random.sample(words, k)
+        seen_sets.append(set(pick))
+        out.append(pick)
+    return out
+
+
+def _hotwords_state_path():
+    return os.path.join(HOTWORDS_DIR, "state.json")
+
+
+def _read_hotwords_state():
+    try:
+        with open(_hotwords_state_path(), "r", encoding="utf-8") as f:
+            d = json.load(f)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_hotwords_state(day, source, mapping):
+    try:
+        Path(HOTWORDS_DIR).mkdir(parents=True, exist_ok=True)
+        with open(_hotwords_state_path(), "w", encoding="utf-8") as f:
+            json.dump({"date": day, "source": source,
+                       "names": {k: len(v) for k, v in mapping.items()},
+                       "at": int(time.time() * 1000)}, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        logger.warning(f"⚠️ 写搜索词状态失败：{e}")
+
+
+def _write_hotwords(mapping, source, day):
+    """每账号一个文件（+ noVNC 静态目录双写），并写进内存供 47831 接口应答。
+    文件格式与热搜接口一致（data[].title），脚本可以直接复用解析逻辑。"""
+    for name, words in mapping.items():
+        payload = {
+            "name": name,
+            "date": day,
+            "source": source,
+            "count": len(words),
+            "generatedAt": int(time.time() * 1000),
+            "data": [{"title": w} for w in words],
+        }
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        _HOTWORDS_TEXT[name] = text
+        for p in (os.path.join(HOTWORDS_DIR, f"{name}.json"),
+                  os.path.join(HOTWORDS_SERVED_DIR, f"zy-hotwords-{name}.json")):
+            try:
+                Path(p).parent.mkdir(parents=True, exist_ok=True)
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(text)
+            except Exception as e:
+                logger.warning(f"⚠️ 写搜索词文件失败 {p}: {e}")
+    if mapping:
+        first = next(iter(mapping))
+        _HOTWORDS_TEXT["_default"] = _HOTWORDS_TEXT.get(first, "")
+
+
+def _load_hotwords_into_memory(names):
+    """复用当天结果时把磁盘文件灌回内存（zy.py 重启后内存是空的）"""
+    for n in names:
         try:
-            Path(p).parent.mkdir(parents=True, exist_ok=True)
-            with open(p, "w", encoding="utf-8") as f:
-                json.dump(output, f, ensure_ascii=False, indent=2)
-            logger.info(f"✅ 热搜词生成完成：{len(entries)} 条 → {p}")
+            text = Path(os.path.join(HOTWORDS_DIR, f"{n}.json")).read_text(encoding="utf-8")
+            if text.strip():
+                _HOTWORDS_TEXT[n] = text
+        except Exception:
+            pass
+    if not _HOTWORDS_TEXT.get("_default"):
+        for n in names:
+            if _HOTWORDS_TEXT.get(n):
+                _HOTWORDS_TEXT["_default"] = _HOTWORDS_TEXT[n]
+                break
+
+
+def generate_hotwords(accounts):
+    """启动前生成每账号的当日搜索词：热搜抓取 → AI 改写 → 分发。
+    AI 未配置/失败/额度不足/超时 → 一律用热搜词兜底，任何异常都不阻断签到。"""
+    if not AI_HOTWORDS_ENABLE:
+        logger.info("· 每日搜索词：已关闭（AI_HOTWORDS_ENABLE=0）")
+        return
+    names = [str(a.get("name") or "").strip() for a in accounts if a.get("name")]
+    if not names:
+        return
+    day = time.strftime("%Y-%m-%d")
+    per = AI_WORDS_PER_ACCOUNT
+
+    # 同一天多次拉起：直接复用，别重复烧 token
+    if HOTWORDS_REUSE_DAY:
+        st = _read_hotwords_state()
+        got = st.get("names") or {}
+        if st.get("date") == day and all(got.get(n, 0) >= max(20, per // 2) for n in names):
+            _load_hotwords_into_memory(names)
+            logger.info(f"🔤 复用今日搜索词：{len(names)} 个账号（{day}，{st.get('source')}），不再重复生成")
+            return
+
+    logger.info(f"🔤 每日搜索词：每账号 {per} 条，共 {len(names)} 个账号"
+                f"（{('模型 ' + AI_MODEL) if AI_API_KEY else '未配 AI_API_KEY，走热搜'}）")
+    pool = _fetch_hot_pool()
+    words, source, usage = [], "", {}
+
+    if not AI_API_KEY:
+        logger.info("   · 未配置 AI_API_KEY → 直接用热搜词兜底")
+    elif not pool:
+        logger.info("   · 热搜池为空，没有可改写的素材 → 跳过 AI")
+    else:
+        want = max(per + 20, int(per * len(names) * 0.7))
+        try:
+            t0 = time.time()
+            words, usage = _ai_hotwords(pool, want)
+            if len(words) >= per:
+                source = "ai"
+                logger.info(f"   🤖 AI 生成 {len(words)} 条（{AI_MODEL}，{time.time()-t0:.1f}s，"
+                            f"token 入 {usage.get('prompt_tokens', '?')} / 出 {usage.get('completion_tokens', '?')}）")
+            else:
+                logger.warning(f"   ⚠️ AI 只给出 {len(words)} 条（每账号要 {per} 条）→ 用热搜词补齐")
+                source = "ai"
         except Exception as e:
-            logger.warning(f"⚠️ 写入热搜词文件失败 {p}: {e}")
+            logger.warning(f"   ⚠️ AI 生成失败：{e}")
+            logger.warning("   ↳ 改用热搜词兜底（额度不足 / 超时 / 网络问题都走这条）")
+
+    if len(words) < per + 5:
+        have = set(words)
+        extra = [w for w in pool if w not in have]
+        words = words + extra
+        source = "ai+hotboard" if words and source == "ai" else ("hotboard" if extra else source)
+
+    if not words:
+        logger.warning("   ⚠️ 既没拿到 AI 词也没拿到热搜词 → 脚本会用自带词池，不影响签到")
+        return
+
+    mapping = dict(zip(names, _distribute(words, len(names), per)))
+    _write_hotwords(mapping, source, day)
+    _save_hotwords_state(day, source, mapping)
+    for n in names:
+        logger.info(f"   ✅ {n:<10} {len(mapping[n]):>3} 条 → {HOTWORDS_DIR}/{n}.json"
+                    f"（接口 /zy-hotwords.json?name={n}）")
+    if len(names) > 1:
+        sets = [set(v) for v in mapping.values()]
+        dup = len(names) - len({frozenset(s) for s in sets})
+        if dup:
+            logger.warning(f"   ⚠️ 有 {dup} 个账号的词表完全相同（词池太小），建议调大 AI_WORDS_PER_ACCOUNT")
 
 
 # ==============================
@@ -4564,6 +4812,13 @@ def main():
     else:
         logger.info("  SC_IDLE_CLOSE_MIN = 0（未启用零输出止损：报不出完成的账号会挂到收工）")
     logger.info(f"  搜索参数请查看「脚本猫-微软积分商城签到脚本」的 UserConfig 页面配置")
+    if not AI_HOTWORDS_ENABLE:
+        logger.info("  每日搜索词 = 关闭（AI_HOTWORDS_ENABLE=0，脚本走自己的热搜链路）")
+    elif AI_API_KEY:
+        logger.info(f"  每日搜索词 = {AI_MODEL} · 每账号 {AI_WORDS_PER_ACCOUNT} 条"
+                    f"（失败/额度不足自动退回热搜词）")
+    else:
+        logger.info("  每日搜索词 = 未配 AI_API_KEY（直接用热搜词，不调 AI）")
 
     # 单实例保护：若已有同脚本的任务实例在运行，直接退出，避免两个任务
     # 并发启动同一批 profile → Chromium 报「Profile error occurred」/互相抢占。
@@ -4641,8 +4896,11 @@ def main():
     # 计划文件在所有账号开机时刻都定好后一次性写出（hold=校准期间暂缓开跑）
     write_run_plan(plan, run_seconds, hold=bool(SC_AUTO_UPDATE or SC_EXT_UPDATE))
 
-    # 启动浏览器前先获取热搜词写入文件（供「脚本猫-微软积分商城签到脚本」读取）
-    generate_hotboard()
+    # 启动浏览器前先定好每账号的当日搜索词（热搜 → AI 改写 → 分发；失败用热搜兜底）
+    try:
+        generate_hotwords(accounts)
+    except Exception as e:
+        logger.warning(f"⚠️ 生成每日搜索词失败（不影响签到，脚本会用自带词池）：{e}")
 
     # 可选随机延迟，避免多个任务同时触发（已配 RUN_WINDOW 时一般用不到）
     if RANDOM_DELAY > 0:

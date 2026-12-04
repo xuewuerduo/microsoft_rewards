@@ -9,8 +9,8 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.2.0** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.1.9 | `__version__` |
+| 脚本 `microsoft-rewards.user.js` | **1.2.1** | 第 4 行 `// @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.0 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -119,6 +119,25 @@
 | `DESKTOP_ENABLE` | `1` | 是否允许拉起 noVNC 桌面（登录用） |
 | `CDP_BASE_PORT` | `9222` | 每账号一个，依次 +1 |
 
+### 每日搜索词（zy.py v1.2.0 起）
+
+启动前抓热榜 → 交给 DeepSeek 改写成人话 → **每账号一个词文件**。AI 不可用时自动退回热搜原词，签到不受影响。
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `AI_API_KEY` | 空 | DeepSeek 官方 key；**不配则直接用热搜词** |
+| `AI_MODEL` | `deepseek-chat` | 模型名 |
+| `AI_BASE_URL` | `https://api.deepseek.com` | 接口地址 |
+| `AI_WORDS_PER_ACCOUNT` | `60` | 每账号生成多少条 |
+| `AI_TEMPERATURE` | `0.95` | 温度，低了词会死板 |
+| `AI_TIMEOUT` | `60` | 生成上百条要十几秒，别设太短 |
+| `AI_HOTWORDS_ENABLE` | `1` | `0` = 整套关掉，脚本走自己的 uapis 链路 |
+| `HOTWORDS_REUSE_DAY` | `1` | 当天生成过就复用，不重复烧 token |
+| `HOTWORDS_DIR` | `/app/data/hotwords` | 词文件目录（`<账号>.json` + `state.json`） |
+
+脚本侧从 `http://127.0.0.1:47831/zy-hotwords.json?name=<账号>` 取自己那份；
+多账号的词**允许重叠，但不会完全一样**。
+
 > 搜索关键词、次数、延迟、浏览时长这些在**脚本的 UserConfig** 里配，
 > 到脚本猫的脚本详情页改，不在面板环境变量里。
 
@@ -136,6 +155,10 @@
 | `🎉 今日任务已全部完成` | 达标，即将关浏览器 |
 | `⏳ 账号 x 连续 N 轮进度没变化` | 预警，再连续几轮会判定停滞 |
 | `⚠️ 账号 x … → 判定停滞` | 已止损，浏览器被关 |
+| `🔥 热搜池：N/44 个平台有返回 → 清洗去重后 M 条` | 抓热榜结果 |
+| `🤖 AI 生成 X 条（deepseek-chat，…token 入 A / 出 B）` | AI 改写成功，正常路径 |
+| `↳ 改用热搜词兜底` | AI 没额度/超时/网络问题，退回热搜原词 |
+| `🔥 使用容器搜索词：N 条（账号 x，来源 …）` | 脚本拿到了自己那份词 |
 
 ---
 
