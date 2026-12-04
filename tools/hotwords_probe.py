@@ -3,6 +3,10 @@
 """搜索词预演：抓热榜 → 直采 + AI → 打印每个账号会拿到的**完整**词表。
 **不启动浏览器、不写入容器目录**，纯本地看效果。
 
+仓库里和朱雀面板里都能跑：面板里没有 zy.py，脚本会按文件名加载同目录的
+「启动浏览器_朱雀.py」（词表逻辑只有那一份）；不带参数时直接用面板配好的
+AI_CONFIG 和 BING_ACCOUNTS，所以面板「调试」里直接执行就能看到当天真实的词表。
+
 AI 配置的读法与 zy.py / 面板完全一致（同一个 AI_CONFIG），命令行只是多给了
 「从文件读」和「只给 key」两个入口，免得 Windows 下 JSON 引号被吃掉：
 
@@ -142,6 +146,38 @@ def read_conf_file(p):
     return None
 
 
+def load_zy():
+    """拿到同目录那份 zy 逻辑，两个环境都能跑：
+    - 仓库里：文件名就是 zy.py，普通 import 即可；
+    - 朱雀面板里：同一份文件改名叫「启动浏览器_朱雀.py」，调试时还会被复制成
+      `.__debug_<uuid>.py`，目录里根本没有 zy.py —— 按文件名加载，保证预演和面板
+      跑的是同一套词表逻辑（不是复制一份代码出来）。
+    """
+    here = Path(__file__).resolve().parent
+    try:
+        import zy
+        return zy, "zy.py"
+    except ModuleNotFoundError as e:
+        if e.name != "zy":        # zy.py 找到了、但它自己的依赖缺了，照实报错
+            raise
+
+    import importlib.util
+    for name in ("启动浏览器_朱雀.py", "zy.py"):
+        p = here / name
+        if not p.exists():
+            continue
+        spec = importlib.util.spec_from_file_location("zy", p)
+        if not spec or not spec.loader:
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["zy"] = mod
+        spec.loader.exec_module(mod)
+        return mod, name
+
+    die(f"同目录下没找到 zy.py 或 启动浏览器_朱雀.py（当前目录：{here}）。\n"
+        "   预演脚本复用面板那份逻辑，请把它和面板脚本放同一目录再跑。")
+
+
 def load_pool(minutes, refresh, zy):
     """抓词池，带分钟级缓存：调比例/账号时不用重复打接口（uapis 会 429 限流）。"""
     if minutes > 0 and not refresh and CACHE.exists():
@@ -194,9 +230,17 @@ def main():
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import logging
-    import zy
+    zy, engine = load_zy()
     if not a.verbose:
         logging.getLogger().setLevel(logging.ERROR)
+
+    # 面板里的那份可能还没更新：缺函数就直说，别让它跑到一半抛 AttributeError
+    missing = [n for n in ("_build_word_mapping", "_pick_direct", "_soft_ok", "_direct_ok")
+               if not hasattr(zy, n)]
+    if missing:
+        die(f"加载到的面板脚本太旧（{engine} v{getattr(zy, '__version__', '未知')}，"
+            f"缺 {', '.join(missing)}）。\n"
+            "   先把面板里的 启动浏览器_朱雀.py 换成与 tools/zy.py 同一个版本（1.2.5）再跑。")
 
     if a.seed >= 0:
         random.seed(a.seed)
@@ -212,6 +256,7 @@ def main():
     line("═")
     print(f" 配置   每号 {per} 条 = AI {per - n_direct} + 直采 {n_direct}"
           f"（直采比例 {zy.HOTWORD_DIRECT_RATIO:.2f}）")
+    print(f" 引擎   {engine} v{getattr(zy, '__version__', '?')}（词表逻辑就这一份）")
     if use_ai and zy.AI_API_KEY:
         print(f" 模型   {zy.AI_MODEL} @ {zy.AI_BASE_URL}（temp {zy.AI_TEMPERATURE}）")
         print(f" 密钥   {mask_key(zy.AI_API_KEY)} ← {src}")
