@@ -49,7 +49,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.12"
+PROBE_VERSION = "1.0.13"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -387,7 +387,9 @@ def _compare_run(a, zy, pool, clean, models, acc, per, seed):
         line()
         print(f" {r['model']}   {st['n']}/{per} 条 · {len(r['chains'])} 组链 · "
               f"{r['secs']:.1f}s · 入 {u.get('prompt_tokens', '?')} "
-              f"出 {u.get('completion_tokens', '?')} token")
+              f"出 {u.get('completion_tokens', '?')} token"
+              + (f" · 挡掉 {meta['ai_dropped']} 条负面"
+                 if meta.get("ai_dropped") else ""))
         line()
         if meta.get("error"):
             print(f" ⚠️  {meta['error']}")
@@ -606,6 +608,9 @@ def main():
         print(f"\n🤖 AI     {meta['ai_words']} 条 / {meta['chains']} 组链"
               f"（入 {u.get('prompt_tokens', '?')} / 出 {u.get('completion_tokens', '?')} token，"
               f"{time.time() - t0:.1f}s）")
+        if meta.get("ai_dropped"):
+            print(f"   🚫 挡掉 {meta['ai_dropped']} 条：模型写了讣告/犯罪/新闻主角体这类硬负面，"
+                  f"整组丢弃")
     if meta["error"]:
         print(f"\n⚠️  {meta['error']}")
         d = meta.get("ai_diag") or {}

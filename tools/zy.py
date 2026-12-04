@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.14"
+__version__ = "1.2.15"
 
 import os
 import re
@@ -767,6 +767,18 @@ HOTWORD_NEGATIVE = re.compile(
     r"|失联|遇害|被杀|刺伤|砍伤|殴打|霸凌|痛哭|裁决|判决|起诉|被捕|落网|涉嫌"
     # 新闻主角开头：没人会这么搜（男子洗手池里画出西游记 / 女子地铁上…）
     r"|^(男子|女子|小伙|大爷|大妈|老人|男童|女童|少年|少女|司机|游客))"
+)
+
+# AI 出词只挡「硬负面」：死亡、犯罪、性侵这一类。
+# 为什么不复用 HOTWORD_NEGATIVE：那套里有 谣言/退保/维权/起诉，
+# 「保险 退保 划算吗」本身是个正常搜索，收进来会误伤真词。
+# 规则 6 已经要求模型避开负面事件，但实测它不总守
+# （这轮 chat 写了「提前退保 谣言」，flash 写了「云旗 郝熠然 起诉 红秀」）。
+HOTWORD_AI_BAD = re.compile(
+    r"(讣告|去世|逝世|身亡|殉职|遇难|死亡|尸体|遗体|猝死|自杀|轻生|坠亡|坠楼"
+    r"|猥亵|性侵|强奸|获刑|判刑|服刑|杀人|凶杀|命案|投毒|拐卖|虐待|家暴"
+    r"|遇害|被杀|刺伤|砍伤|殴打|霸凌"
+    r"|^(男子|女子|小伙|大爷|大妈|老人|男童|女童|少年|少女))"
 )
 
 
@@ -1432,7 +1444,7 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     """
     meta = {"source": "", "pool": 0, "clean": 0, "direct": 0, "direct_cand": 0,
             "direct_used": 0, "direct_words": [], "loose_words": 0, "ai_words": 0,
-            "chains": 0, "usage": {}, "error": ""}
+            "chains": 0, "usage": {}, "error": "", "ai_dropped": 0}
     if pool is None or clean_pool is None:
         pool, clean_pool = _fetch_hot_pool()
     meta["pool"], meta["clean"] = len(pool), len(clean_pool)
@@ -1457,6 +1469,16 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
         meta["ai_diag"] = diag
         try:
             chains, usage = _ai_hotwords(pool, want, diag)
+            # 模型不一定守规则 6（会写「提前退保 谣言」「云旗 郝熠然 起诉 红秀」）。
+            # 整组丢而不是只删那个词：链首被挡掉后，剩下的追问会变成「红秀 怎么了」
+            # 这种没头没尾的孤立词，比不写还怪。
+            before = sum(len(c) for c in chains)
+            chains = [c for c in chains
+                      if not any(HOTWORD_AI_BAD.search(w) for w in c)]
+            dropped = before - sum(len(c) for c in chains)
+            meta["ai_dropped"] = dropped
+            if dropped:
+                logger.info(f"   🚫 AI 出词挡掉 {dropped} 条（讣告/犯罪/新闻主角体这类硬负面）")
             words = [w for c in chains for w in c]
             meta["usage"] = usage if isinstance(usage, dict) else {}
             source = "ai"
