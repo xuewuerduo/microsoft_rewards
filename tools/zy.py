@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.8"
+__version__ = "1.2.9"
 
 import os
 import re
@@ -1032,12 +1032,46 @@ _AI_PROMPT = """下面是今天各平台热榜抓到的标题（原始、带媒�
 def _parse_chains(text):
     """把模型输出解析成「话题链」列表：[[主题, 追问, 追问], ...]。
     主格式是「一行一组、组内用 | 分隔」——比空行分组抗噪：模型漏一个空行不会把两组黏在一起。
-    没有 | 的旧格式仍兼容（按空行分组）。每组最多 3 条，全局去重。"""
-    raw_lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    模型实际会输出各种花活，这里逐层兜：
+      ① 包在 ``` 代码块里、前面加「好的，以下是」→ 剥壳
+      ② 全角竖线 ｜ / 箭头 → / > 、顿号分隔 → 一律当 |
+      ③ 一条一行但没写 | → 一行一组（不能整体塞成一组，那样只会取到 3 条）
+      ④ 都没有才退回「空行分组」的旧格式
+    每组最多 3 条，全局去重。"""
+    t = (text or "").strip()
+    if not t:
+        return []
+    t = re.sub(r"```[a-zA-Z0-9_-]*", "", t)                 # 代码块围栏
+    t = re.sub(r"^\s*(?:好的|以下是|这是|按你的要求)[^\n]*\n", "", t)   # 客套开场白
+    t = t.replace("｜", "|")
+    t = re.sub(r"\s*(?:→|-->|->|=>|＞)\s*", "|", t)           # 箭头也当分隔
+    if t.lstrip().startswith(("[", "{")):                    # 模型偶尔直接吐 JSON
+        try:
+            items = []
+
+            def _flat(o):
+                if isinstance(o, str):
+                    items.append(o)
+                elif isinstance(o, list):
+                    for x in o:
+                        _flat(x)
+                elif isinstance(o, dict):
+                    for x in o.values():
+                        _flat(x)
+            _flat(json.loads(t))
+            if items:
+                t = "\n".join(items)
+        except Exception:
+            pass
+    raw_lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
     if any("|" in ln for ln in raw_lines):
         groups = [ln.split("|") for ln in raw_lines]
+    elif len(raw_lines) >= 4:
+        # 模型没按格式写，只把词一条一行列出来：每行自己成一组。
+        # 这时没有「联动」语义了，但词能用；总比解析出 0 条、整天走热搜兜底强。
+        groups = [[ln] for ln in raw_lines]
     else:
-        groups = [g.splitlines() for g in re.split(r"\n\s*\n", text or "")]
+        groups = [g.splitlines() for g in re.split(r"\n\s*\n", t)]
 
     chains, seen = [], set()
     for group in groups:
@@ -1056,10 +1090,14 @@ def _parse_chains(text):
     return chains
 
 
-def _ai_hotwords(pool, want):
+def _ai_hotwords(pool, want, diag=None):
     """调 DeepSeek 生成搜索词，返回 (chains, usage)：chains 是 [[词,词,...], ...]，
     每组 2–3 条，组内顺序有意义（第 1 条主题、后两条追问），脚本靠它做「联动搜索」。
-    失败由调用方兜底。只用标准库 urllib；非 200 直接抛 RuntimeError。"""
+    失败由调用方兜底。只用标准库 urllib；非 200 直接抛 RuntimeError。
+
+    diag（可选 dict）：把「模型到底回了什么」带出来——HTTP 200 但解析出 0 条时，
+    光看「AI 只给了 0 条」什么也判断不了（是 content 空、被 max_tokens 截断，
+    还是格式不对全被过滤）。"""
     sample = pool[:90]           # 只喂 90 条：省 token，也避免长尾垃圾把模型带偏
     titles = "\n".join(f"{i}. {w}" for i, w in enumerate(sample, 1))
     body = {
@@ -1067,7 +1105,9 @@ def _ai_hotwords(pool, want):
         "messages": [{"role": "user",
                       "content": _AI_PROMPT.format(want=want, titles=titles)}],
         "temperature": AI_TEMPERATURE,
-        "max_tokens": max(900, want * 14),
+        # 中文输出要留足预算：48 条词约 20 行、每行 25~30 字，按 1 字≈1 token 算
+        # 也要 600 起。多账号时 want 会翻几倍，原来 900 的上限会把输出从中间截断。
+        "max_tokens": max(1500, want * 26),
         "stream": False,
     }
     req = urllib.request.Request(
@@ -1081,11 +1121,59 @@ def _ai_hotwords(pool, want):
         with urllib.request.urlopen(req, timeout=AI_TIMEOUT) as r:
             raw = r.read().decode("utf-8", "ignore")
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"HTTP {e.code} {str(e.read()[:160])}") from None
+        detail = e.read()[:400].decode("utf-8", "ignore")
+        if diag is not None:
+            diag.update({"model": AI_MODEL, "http": e.code, "detail": detail})
+        raise RuntimeError(f"HTTP {e.code} {detail[:160]}") from None
     data = json.loads(raw)
-    text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    choice = (data.get("choices") or [{}])[0] or {}
+    msg = choice.get("message") or {}
+    text = (msg.get("content") or "").strip()
+    think = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+    used_think = False
+    if not text and think:
+        # 推理型模型偶尔只填 reasoning_content，content 留空；直接放弃等于白花钱
+        text, used_think = think, True
     usage = data.get("usage") or {}
-    return _parse_chains(text), usage
+    chains = _parse_chains(text)
+    if diag is not None:
+        diag.update({
+            "model": AI_MODEL,
+            "http": 200,
+            "finish": choice.get("finish_reason"),
+            "content_len": len(text),
+            "think_len": len(think),
+            "used_think": used_think,
+            "chains": len(chains),
+            "words": sum(len(c) for c in chains),
+            "head": text[:240],
+            "raw_head": "" if text else raw[:240],
+        })
+    return chains, usage
+
+
+def _ai_diag_brief(diag):
+    """把 AI 调用诊断压成一行，跟在「AI 只给了 N 条」后面。
+    没有这行的话，用户只看到「0 条」，根本分不清是模型名错、被 max_tokens 截断，
+    还是格式不对全被 _word_ok 过滤掉了。"""
+    if not diag:
+        return ""
+    parts = []
+    if diag.get("http"):
+        parts.append(f"HTTP {diag['http']}")
+    if diag.get("model"):
+        parts.append(f"model={diag['model']}")
+    if diag.get("finish"):
+        parts.append(f"finish={diag['finish']}")
+    if "content_len" in diag:
+        parts.append(f"content={diag['content_len']}字")
+    if diag.get("think_len") and diag.get("used_think"):
+        parts.append("取的是 reasoning_content")
+    if diag.get("finish") == "length":
+        parts.append("输出被 max_tokens 截断")
+    if diag.get("detail"):
+        parts.append(f"响应={str(diag['detail'])[:160]}")
+    return ("（" + "，".join(parts) + "）") if parts else ""
 
 
 def _distribute_chains(chains, n_accounts, per):
@@ -1243,13 +1331,17 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
         meta["error"] = "热搜池为空"
     else:
         want = max(n_ai + 15, int(n_ai * len(names) * 0.8))
+        diag = {}
+        meta["ai_diag"] = diag
         try:
-            chains, usage = _ai_hotwords(pool, want)
+            chains, usage = _ai_hotwords(pool, want, diag)
             words = [w for c in chains for w in c]
             meta["usage"] = usage if isinstance(usage, dict) else {}
             source = "ai"
             if len(words) < n_ai:
-                meta["error"] = f"AI 只给了 {len(words)} 条（要 {n_ai} 条）"
+                # 0 条时别只说「AI 只给了 0 条」：把 finish_reason / content 长度 / 开头
+                # 一起写进 error，否则用户只能猜是模型名错、被截断、还是格式全被过滤。
+                meta["error"] = f"AI 只给了 {len(words)} 条（要 {n_ai} 条）{_ai_diag_brief(diag)}"
         except Exception as e:
             meta["error"] = f"AI 生成失败：{e}"
             chains, words = [], []

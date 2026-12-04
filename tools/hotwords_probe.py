@@ -45,6 +45,9 @@ try:
 except Exception:
     pass
 
+# 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
+PROBE_VERSION = "1.0.6"
+
 # 热榜接口有频率限制（连续跑几次就 429），词池缓存到临时目录，调比例时不用重复抓
 CACHE = Path(tempfile.gettempdir()) / "wrjf-hotwords-pool.json"
 
@@ -328,7 +331,7 @@ def main():
     if missing:
         die(f"加载到的面板脚本太旧（{engine} v{getattr(zy, '__version__', '未知')}，"
             f"缺 {', '.join(missing)}）。\n"
-            "   先把面板里的 启动浏览器_朱雀.py 换成与 tools/zy.py 同一个版本（1.2.6）再跑。")
+            "   先把面板里的 启动浏览器_朱雀.py 换成与 tools/zy.py 同一个版本（≥1.2.9）再跑。")
 
     if a.diag:
         print()
@@ -352,7 +355,7 @@ def main():
     line("═")
     print(f" 配置   每号 {per} 条 = AI {per - n_direct} + 直采 {n_direct}"
           f"（直采比例 {zy.HOTWORD_DIRECT_RATIO:.2f}）")
-    print(f" 引擎   {engine} v{getattr(zy, '__version__', '?')}（词表逻辑就这一份）")
+    print(f" 引擎   {engine} v{getattr(zy, '__version__', '?')} · 预演 v{PROBE_VERSION}")
     if use_ai and zy.AI_API_KEY:
         print(f" 模型   {zy.AI_MODEL} @ {zy.AI_BASE_URL}（temp {zy.AI_TEMPERATURE}）")
         print(f" 密钥   {mask_key(zy.AI_API_KEY)} ← {src}")
@@ -396,6 +399,21 @@ def main():
               f"{time.time() - t0:.1f}s）")
     if meta["error"]:
         print(f"\n⚠️  {meta['error']}")
+        d = meta.get("ai_diag") or {}
+        if d and not meta["ai_words"]:
+            if d.get("model"):
+                print(f"   模型    {d['model']} @ {zy.AI_BASE_URL}")
+            if d.get("head"):
+                print(f"   返回    {d['head'][:180].replace(chr(10), ' / ')}")
+            elif d.get("raw_head"):
+                print(f"   响应体  {d['raw_head'][:180]}")
+            if d.get("http") == 200 and not d.get("content_len") and not d.get("think_len"):
+                print("   ↳ 模型返回空内容：多半是 model 名在这个服务商不存在"
+                      "（鉴权先过、模型校验在后，所以不会报 400）——换成文档里的模型名再试，"
+                      "DeepSeek 官方是 deepseek-chat / deepseek-reasoner")
+            if d.get("finish") == "length":
+                print("   ↳ 输出被 max_tokens 截断：把 AI_CONFIG 的 words_per_account 调小，"
+                      "或换成长输出更稳的模型")
     if meta["direct_used"]:
         print(f"📌 实际直采 {meta['direct_used']} 条/号")
     if meta.get("loose_words"):
