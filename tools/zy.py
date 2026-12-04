@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 import os
 import re
@@ -546,9 +546,27 @@ HOTBOARD_CLEAN_PATTERN = re.compile(r'[^\u4e00-\u9fa5a-zA-Z0-9]')
 #       ② 交给 AI 做「挑 + 改」：剔梗词/灾难新闻、压长短标题、按话题链拼追问
 #       ③ AI 失败/没额度/超时 → 直接拿清洗后的热搜词兜底，签到不受影响
 # 多账号：各账号的词允许重叠，但集合不能完全相同（避免两号搜出同一批词）。
+_AI_KEY_ALIAS = {
+    "apikey": "api_key", "key": "api_key", "token": "api_key",
+    "baseurl": "base_url", "url": "base_url", "endpoint": "base_url",
+    "temperature": "temperature", "temp": "temperature",
+    "wordsperaccount": "words_per_account", "words": "words_per_account",
+    "enable": "enable", "enabled": "enable",
+}
+
+
+def _ai_norm_key(k):
+    """键名归一：大写/小写、AI_ 前缀、下划线/横线、驼峰 → 同一个规范名。
+    AI_MODEL / ai_model / model / Model 都归到 model；apiKey / API_KEY / api_key 都归到 api_key。"""
+    key = str(k).strip().lower()
+    if key.startswith("ai_"):
+        key = key[3:]
+    key = key.replace("_", "").replace("-", "").replace(" ", "")
+    return _AI_KEY_ALIAS.get(key, key)
+
+
 def _ai_conf():
-    """AI 配置整包：面板里只配一个环境变量 AI_CONFIG（JSON），省得填七八个。
-    键名两种写法都认：model / AI_MODEL、api_key / AI_API_KEY 均可，大小写不敏感。"""
+    """AI 配置整包：面板里只配一个环境变量 AI_CONFIG（JSON），省得填七八个。"""
     raw = (os.getenv("AI_CONFIG") or "").strip()
     if not raw:
         return {}
@@ -560,13 +578,7 @@ def _ai_conf():
     if not isinstance(data, dict):
         logger.warning("⚠️ AI_CONFIG 必须是一个 JSON 对象，已忽略")
         return {}
-    conf = {}
-    for k, v in data.items():
-        key = str(k).strip().lower()
-        if key.startswith("ai_"):
-            key = key[3:]
-        conf[key] = v
-    return conf
+    return {_ai_norm_key(k): v for k, v in data.items()}
 
 
 def _ai_get(conf, key, env, default, cast=str, lo=None, hi=None):

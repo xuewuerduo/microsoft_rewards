@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.2.1** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.1 | `__version__` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.2 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -131,7 +131,8 @@
  "temperature":0.95,"timeout":60,"words_per_account":60,"enable":true}
 ```
 
-键名两种写法都认：`model` 或 `AI_MODEL`、`api_key` 或 `AI_API_KEY`，大小写不敏感。
+键名**不挑写法**：`api_key`、`API_KEY`、`apiKey`、`key`、`AI_API_KEY` 都等价；
+`model` 同理；`words_per_account` 也能写成 `wordsPerAccount` 或 `words`。大小写不敏感。
 JSON 写坏（少引号等）不会让任务崩，会打一行 `⚠️ AI_CONFIG 不是合法 JSON` 后回落单项变量。
 示例文件：`tools/ai-config.example.json`。
 
