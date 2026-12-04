@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.2.3** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.9 | `__version__` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.10 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -183,17 +183,25 @@
 
 `--no-ai` 看纯热榜效果，`--ratio 0.3` 试别的比例，`--save tmp/x.json` 存下来对比。
 
-**AI 只给了 0 条时看这两行（v1.2.9 起）**：
+**AI 词不够时看这三行（v1.2.10 起）**：
 
 ```
-⚠️  AI 只给了 0 条（要 48 条）（HTTP 200，model=xxx，finish=stop，content=0字）
-   响应体  {"choices": [{"message": {"content": ""}}], ...}
+⚠️  AI 只给了 0 条（要 48 条）（HTTP 200，model=xxx，finish=length，正文=0字，思考=2431字，已放大到 8192 token 重试过）
+   思考    额外4条短；中总28。先看看哪些适合做搜索词…
+   ↳ 正文一个字都没有：2431 字全花在思考过程上（典型的推理模型）…
 ```
 
-`content=0字` + `finish=stop` = 模型确实返回了空串，基本是 `model` 名在该服务商不存在
-（鉴权先过、模型校验在后，所以不会报 400）→ 换成服务商文档里的模型名；
-`finish=length` = 输出被 `max_tokens` 截断，调小 `words_per_account` 或换长输出更稳的模型；
-有 `content` 但解析出 0 条 = 格式不对，把「返回」那行贴出来看。
+对号入座：
+
+| 看到什么 | 意思 | 怎么办 |
+|---|---|---|
+| `思考=N字` + `正文=0字` | **推理模型**（`deepseek-flash` / `deepseek-reasoner` 这类）先思考再答，思考把预算吃光 | 换 `deepseek-chat`，或把 `max_tokens` 提到 8192 |
+| `finish=length` + 有正文 | 正常模型但预算给小了 | 调大 `max_tokens`，或调小 `words_per_account` |
+| `正文=0字` + `finish=stop` | 模型返回了空串，多半是 `model` 名在该服务商不存在 | 换成文档里的模型名 |
+| 有正文但解析出 0 条 | 格式不对 | 把「正文」那行贴出来 |
+
+> **别用推理模型跑这个任务。** 它要先写一段思考再输出，48 条词这种活儿用不上推理，
+> 白等十几秒还容易把预算烧光。`deepseek-chat` 是直接出结果的对话模型，够用且便宜。
 
 **在面板里也能直接跑**：容器里没有 `zy.py`，只有改名后的 `启动浏览器_朱雀.py`，
 预演脚本会按文件名加载同目录那一份（词表逻辑只有一处，不会出现「预演一套、真跑一套」）。
@@ -206,8 +214,14 @@
 
 ```json
 {"api_key":"sk-xxx","base_url":"https://api.deepseek.com","model":"deepseek-chat",
- "temperature":0.95,"timeout":60,"words_per_account":60,"direct_ratio":0.2,"enable":true}
+ "temperature":0.95,"timeout":60,"words_per_account":60,"direct_ratio":0.2,
+ "max_tokens":4000,"enable":true}
 ```
+
+**模型怎么选**：用**非推理**模型。`deepseek-chat` 就够——给 90 条标题、输出 48 条短词，
+本质是「改写 + 排版」，用不上推理。`deepseek-flash` / `deepseek-reasoner` 会先写一大段
+思考过程，实测 1638 token 全花在思考上、正文 0 字就撞上限。真要用，把 `max_tokens`
+开到 8192，脚本也会自动重试一次。
 
 键名**不挑写法**：`api_key`、`API_KEY`、`apiKey`、`key`、`AI_API_KEY` 都等价；
 `model` 同理；`words_per_account` 也能写成 `wordsPerAccount` 或 `words`。大小写不敏感。
@@ -221,6 +235,8 @@ JSON 写坏（少引号等）不会让任务崩，会打一行 `⚠️ AI_CONFIG
 | `AI_MODEL` | `deepseek-chat` | 模型名 |
 | `AI_BASE_URL` | `https://api.deepseek.com` | 接口地址 |
 | `AI_WORDS_PER_ACCOUNT` | `60` | 每账号生成多少条（20–200） |
+| `AI_MAX_TOKENS` | `4000` | 单次输出上限；推理模型要往大调（最大 8192） |
+| `AI_RETRY_TOKENS` | `8192` | 撞 `finish=length` 后重试用的预算 |
 | `HOTWORD_DIRECT_RATIO` | `0.2` | 每号有多少条直接取热榜短实体词（0–0.7）。0 = 全 AI |
 | `AI_TEMPERATURE` | `0.95` | 温度，低了词会死板（0–2） |
 | `AI_TIMEOUT` | `60` | 生成上百条要十几秒，别设太短（≥10） |

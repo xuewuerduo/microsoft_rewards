@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.9"
+__version__ = "1.2.10"
 
 import os
 import re
@@ -688,6 +688,11 @@ AI_MODEL = str(_ai_get(_AI_CONF, "model", "AI_MODEL", "deepseek-chat")).strip()
 AI_TIMEOUT = _ai_get(_AI_CONF, "timeout", "AI_TIMEOUT", "60", int, lo=10)   # 生成上百条要十几秒，别设太短
 AI_TEMPERATURE = _ai_get(_AI_CONF, "temperature", "AI_TEMPERATURE", "0.95", float, lo=0.0, hi=2.0)
 AI_WORDS_PER_ACCOUNT = _ai_get(_AI_CONF, "words_per_account", "AI_WORDS_PER_ACCOUNT", "60", int, lo=20, hi=200)
+# 单次输出上限。推理模型（deepseek-flash 这类）会先写一大段 thinking，
+# 预算给少了正文一个字都写不出来（实测 1638 token 全花在思考上，正文 0 字）。
+AI_MAX_TOKENS = _ai_get(_AI_CONF, "max_tokens", "AI_MAX_TOKENS", "4000", int, lo=200)
+# 撞到 length 截断后放大预算重试一次；8192 是 DeepSeek 单次输出的上限
+AI_RETRY_TOKENS = _ai_get(_AI_CONF, "retry_tokens", "AI_RETRY_TOKENS", "8192", int, lo=500)
 # 直采比例：每账号 per 条里，有多少条直接取「筛过的短实体热榜词」。
 # 实测：44 个榜单筛下来每天只剩 10~15 条能用的（书影音名为主），所以默认 0.2；
 #              调高到 0.3 只会让词池更偏影视书，并不会更「像人」。
@@ -1097,64 +1102,95 @@ def _ai_hotwords(pool, want, diag=None):
 
     diag（可选 dict）：把「模型到底回了什么」带出来——HTTP 200 但解析出 0 条时，
     光看「AI 只给了 0 条」什么也判断不了（是 content 空、被 max_tokens 截断，
-    还是格式不对全被过滤）。"""
+    还是格式不对全被过滤）。
+
+    推理模型（deepseek-flash 这类）会把预算全花在 thinking 上，正文一个字没写就
+    撞到上限。**reasoning_content 里的内容是思考过程，绝不能当词表用**——里面是
+    「额外4条短；中总28」这种自言自语。这时只做一件事：放大预算重试一次。"""
     sample = pool[:90]           # 只喂 90 条：省 token，也避免长尾垃圾把模型带偏
     titles = "\n".join(f"{i}. {w}" for i, w in enumerate(sample, 1))
-    body = {
-        "model": AI_MODEL,
-        "messages": [{"role": "user",
-                      "content": _AI_PROMPT.format(want=want, titles=titles)}],
-        "temperature": AI_TEMPERATURE,
-        # 中文输出要留足预算：48 条词约 20 行、每行 25~30 字，按 1 字≈1 token 算
-        # 也要 600 起。多账号时 want 会翻几倍，原来 900 的上限会把输出从中间截断。
-        "max_tokens": max(1500, want * 26),
-        "stream": False,
-    }
-    req = urllib.request.Request(
-        f"{AI_BASE_URL}/chat/completions",
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={"Authorization": f"Bearer {AI_API_KEY}",
-                 "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=AI_TIMEOUT) as r:
-            raw = r.read().decode("utf-8", "ignore")
-    except urllib.error.HTTPError as e:
-        detail = e.read()[:400].decode("utf-8", "ignore")
-        if diag is not None:
-            diag.update({"model": AI_MODEL, "http": e.code, "detail": detail})
-        raise RuntimeError(f"HTTP {e.code} {detail[:160]}") from None
-    data = json.loads(raw)
-    choice = (data.get("choices") or [{}])[0] or {}
-    msg = choice.get("message") or {}
-    text = (msg.get("content") or "").strip()
-    think = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
-    used_think = False
-    if not text and think:
-        # 推理型模型偶尔只填 reasoning_content，content 留空；直接放弃等于白花钱
-        text, used_think = think, True
+    prompt = _AI_PROMPT.format(want=want, titles=titles)
+
+    def call(max_tokens, extra=""):
+        body = {
+            "model": AI_MODEL,
+            "messages": [{"role": "user", "content": prompt + extra}],
+            "temperature": AI_TEMPERATURE,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        req = urllib.request.Request(
+            f"{AI_BASE_URL}/chat/completions",
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {AI_API_KEY}",
+                     "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=AI_TIMEOUT) as r:
+                raw = r.read().decode("utf-8", "ignore")
+        except urllib.error.HTTPError as e:
+            detail = e.read()[:400].decode("utf-8", "ignore")
+            if diag is not None:
+                diag.update({"model": AI_MODEL, "http": e.code, "detail": detail})
+            raise RuntimeError(f"HTTP {e.code} {detail[:160]}") from None
+        data = json.loads(raw)
+        choice = (data.get("choices") or [{}])[0] or {}
+        msg = choice.get("message") or {}
+        return ((msg.get("content") or "").strip(),
+                (msg.get("reasoning_content") or msg.get("reasoning") or "").strip(),
+                choice, data)
+
+    # 中文输出留足预算：48 条词约 20 行 × 25~30 字。推理模型还要额外留思考的量。
+    first_max = max(AI_MAX_TOKENS, want * 26)
+    text, think, choice, data = call(first_max)
     usage = data.get("usage") or {}
     chains = _parse_chains(text)
+    first_finish = choice.get("finish_reason")
+    retried, used_max = False, first_max
+
+    # 被 max_tokens 截断 → 翻三倍预算重来一次（上限 8192，DeepSeek 单次输出上限）
+    if first_finish == "length" and sum(len(c) for c in chains) < want:
+        retried = True
+        used_max = min(8192, max(AI_RETRY_TOKENS, want * 60))
+        try:
+            t2, th2, ch2, d2 = call(
+                used_max, "\n\n直接输出词表。不要写任何思考过程、计划、数量统计或说明。")
+            c2 = _parse_chains(t2)
+            u2 = d2.get("usage") or {}
+            usage = {
+                "prompt_tokens": (usage.get("prompt_tokens") or 0) + (u2.get("prompt_tokens") or 0),
+                "completion_tokens": (usage.get("completion_tokens") or 0)
+                                     + (u2.get("completion_tokens") or 0),
+            }
+            # 取词多的那份；重试版若更差（比如又空）就保留第一次的结果
+            if sum(len(c) for c in c2) >= sum(len(c) for c in chains):
+                text, think, choice, chains = t2, th2, ch2, c2
+        except Exception:
+            pass          # 重试失败就用手上这份，调用方还有热搜兜底
+
     if diag is not None:
         diag.update({
             "model": AI_MODEL,
             "http": 200,
             "finish": choice.get("finish_reason"),
+            "first_finish": first_finish,
+            "retried": retried,
+            "max_tokens": used_max,
             "content_len": len(text),
             "think_len": len(think),
-            "used_think": used_think,
+            "think_head": think[:120],
             "chains": len(chains),
             "words": sum(len(c) for c in chains),
             "head": text[:240],
-            "raw_head": "" if text else raw[:240],
+            "raw_head": "" if text else "(content 为空)",
         })
     return chains, usage
 
 
 def _ai_diag_brief(diag):
     """把 AI 调用诊断压成一行，跟在「AI 只给了 N 条」后面。
-    没有这行的话，用户只看到「0 条」，根本分不清是模型名错、被 max_tokens 截断，
+    没有这行的话，用户只看到「0 条」，根本分不清是模型名错、正文被 thinking 吃光、
     还是格式不对全被 _word_ok 过滤掉了。"""
     if not diag:
         return ""
@@ -1166,11 +1202,13 @@ def _ai_diag_brief(diag):
     if diag.get("finish"):
         parts.append(f"finish={diag['finish']}")
     if "content_len" in diag:
-        parts.append(f"content={diag['content_len']}字")
-    if diag.get("think_len") and diag.get("used_think"):
-        parts.append("取的是 reasoning_content")
-    if diag.get("finish") == "length":
-        parts.append("输出被 max_tokens 截断")
+        parts.append(f"正文={diag['content_len']}字")
+    if diag.get("think_len"):
+        parts.append(f"思考={diag['think_len']}字")
+    if diag.get("retried"):
+        parts.append(f"已放大到 {diag.get('max_tokens')} token 重试过")
+    elif diag.get("finish") == "length":
+        parts.append(f"撞到 max_tokens={diag.get('max_tokens')} 上限")
     if diag.get("detail"):
         parts.append(f"响应={str(diag['detail'])[:160]}")
     return ("（" + "，".join(parts) + "）") if parts else ""

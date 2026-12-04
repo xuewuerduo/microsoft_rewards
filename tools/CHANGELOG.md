@@ -15,6 +15,33 @@
 
 ---
 
+## v1.2.10 · 2026-12-04（仅 zy.py + tools/hotwords_probe.py：推理模型把预算吃光，改重试 + 不再拿思考当词）
+
+> `tools/zy.py` 1.2.9 → **1.2.10**（6397 行 / `b64eaed3`）；`tools/hotwords_probe.py` 1.0.6 → **1.0.7**（500 行 / `67cb903f`）。
+
+- **改了什么**：
+  1. **不再把 `reasoning_content` 当词表**。v1.2.9 那个「content 空就读 reasoning」的兼容是错的：
+     推理模型在里面写的是思考过程（实测原话「额外4条短；中总28」），直接被当搜索词写进了词表。
+     现在 reasoning 只用于诊断，绝不参与解析。
+  2. **截断自动重试**：`finish_reason=length` 且词不够时，放大预算重来一次
+     （`AI_RETRY_TOKENS`，默认 8192），并在 prompt 末尾追加「不要写任何思考过程」。
+     两次取词多的那份，token 用量累加。
+  3. **预算可配**：新增 `AI_MAX_TOKENS`（默认 4000）/ `AI_RETRY_TOKENS`（默认 8192），
+     都能写进 `AI_CONFIG`。
+  4. 诊断行更准：`正文=N字`、`思考=N字`、`已放大到 8192 token 重试过`。
+
+- **为什么改**：面板实跑 `deepseek-flash` 的输出是
+  `finish=length，content=2431字，取的是 reasoning_content`
+  —— 1638 completion token 全花在思考上，正文一个字没写就撞上限，只捞出 3 条，
+  其中「额外4条短；中总28」还是模型的思考碎片。
+
+- **怎么验证**：
+  1. 换 `model` 为 `deepseek-chat` 后应看到 `🤖 AI 48 条 / 16 组链`，`⚠️ 未过滤` 那行消失。
+  2. 坚持用推理模型：日志应出现 `已放大到 8192 token 重试过`，且链里不再出现
+     「额外N条」「目标长度分布」这类句子——出现即说明还在被当词表用，直接报 bug。
+
+---
+
 ## v1.2.9 · 2026-12-04（仅 zy.py + tools/hotwords_probe.py：AI 返回 0 条时能自证原因）
 
 > `tools/zy.py` 1.2.8 → **1.2.9**（6359 行 / `1b018713`）；`tools/hotwords_probe.py` 1.0.5 → **1.0.6**（494 行 / `384cf476`）。

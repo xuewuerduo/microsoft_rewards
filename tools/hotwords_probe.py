@@ -46,7 +46,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.6"
+PROBE_VERSION = "1.0.7"
 
 # 热榜接口有频率限制（连续跑几次就 429），词池缓存到临时目录，调比例时不用重复抓
 CACHE = Path(tempfile.gettempdir()) / "wrjf-hotwords-pool.json"
@@ -400,20 +400,26 @@ def main():
     if meta["error"]:
         print(f"\n⚠️  {meta['error']}")
         d = meta.get("ai_diag") or {}
-        if d and not meta["ai_words"]:
+        if d:
             if d.get("model"):
-                print(f"   模型    {d['model']} @ {zy.AI_BASE_URL}")
+                print(f"   模型    {d['model']} @ {zy.AI_BASE_URL}"
+                      f"（max_tokens={d.get('max_tokens')}）")
             if d.get("head"):
-                print(f"   返回    {d['head'][:180].replace(chr(10), ' / ')}")
-            elif d.get("raw_head"):
-                print(f"   响应体  {d['raw_head'][:180]}")
-            if d.get("http") == 200 and not d.get("content_len") and not d.get("think_len"):
+                print(f"   正文    {d['head'][:160].replace(chr(10), ' / ')}")
+            if d.get("think_len") and not d.get("content_len"):
+                print(f"   思考    {d.get('think_head', '')[:120].replace(chr(10), ' / ')}")
+                print(f"   ↳ 正文一个字都没有：{d['think_len']} 字全花在思考过程上"
+                      f"（典型的推理模型），已放大到 {d.get('max_tokens')} token 重试仍不够")
+                print("   ↳ 最快解法：AI_CONFIG 里把 model 换成 deepseek-chat"
+                      "（不思考、直接输出，48 条词十几秒就好）")
+                print("   ↳ 暂时不想换：把 max_tokens 调到 8192，或把 words_per_account 减到 30")
+            elif d.get("finish") == "length":
+                print(f"   ↳ 正文写到一半撞到 max_tokens={d.get('max_tokens')} 上限："
+                      "把 AI_CONFIG 的 max_tokens 调大，或把 words_per_account 调小")
+            elif d.get("http") == 200 and not d.get("content_len"):
                 print("   ↳ 模型返回空内容：多半是 model 名在这个服务商不存在"
                       "（鉴权先过、模型校验在后，所以不会报 400）——换成文档里的模型名再试，"
                       "DeepSeek 官方是 deepseek-chat / deepseek-reasoner")
-            if d.get("finish") == "length":
-                print("   ↳ 输出被 max_tokens 截断：把 AI_CONFIG 的 words_per_account 调小，"
-                      "或换成长输出更稳的模型")
     if meta["direct_used"]:
         print(f"📌 实际直采 {meta['direct_used']} 条/号")
     if meta.get("loose_words"):
