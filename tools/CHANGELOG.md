@@ -15,6 +15,27 @@
 
 ---
 
+## v1.2.19 · 2026-12-05（仅 zy.py：platforms 写法启动横幅误报「未配 key」）
+
+> `tools/zy.py` 1.2.18 → **1.2.19**（6706 行 / `5f89fb21`）；`tools/hotwords_probe.py` 保持 1.0.18。
+> 脚本本体 `microsoft-rewards.user.js` 没动，仍是 1.2.3。
+
+- **改了什么**：修启动横幅和「每日搜索词」那行的 key 判断——原来只看顶层 `AI_API_KEY`，
+  platforms 写法把 key 放在各平台块里、顶层为空，于是日志一边说
+  `每日搜索词 = 未配 AI_API_KEY（不调 AI）`、一边又打出
+  `🤖 AI 生成 134 条（DeepSeek官方·deepseek-chat）`，自相矛盾，看着吓人。
+  新增 `_ai_has_key()` / `_ai_first_key()` 走整链判断，横幅正确显示
+  「平台名·模型名」和脱敏 key。实际出词逻辑本来就没问题（走的是整链），这次只修显示。
+- **为什么改**：12-05 白天真实运行日志里出现了上面那对矛盾行，实际 AI 出词 134 条正常，
+  但启动提示会误导人以为 AI 没跑、词表是热搜兜底。
+- **影响文件**：`tools/zy.py`（约 +26 行，3 处判断）。
+- **怎么验证**：下次启动日志第一行块应显示
+  `每日搜索词 = DeepSeek官方·deepseek-chat · 每账号 60 条` 和
+  `· 配置来源：AI_CONFIG 整包 … key=sk-xxx…xxxx`，
+  不再出现「未配 AI_API_KEY」和那条 WARNING。platforms / 老写法都不受影响。
+
+---
+
 ## v1.2.18 · 2026-12-05（仅 zy.py + tools/hotwords_probe.py：AI_CONFIG 带下划线的键读不到 + 预演环境变量报告 + compare 丢 key）
 
 > `tools/zy.py` 1.2.17 → **1.2.18**（6680 行 / `5cb90362`）；`tools/hotwords_probe.py` 1.0.15 → **1.0.18**。

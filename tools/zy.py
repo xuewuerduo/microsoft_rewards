@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.18"
+__version__ = "1.2.19"
 
 import os
 import re
@@ -807,6 +807,31 @@ AI_PROVIDERS_OVERRIDE = None
 
 def _ai_providers():
     return AI_PROVIDERS_OVERRIDE or AI_PROVIDERS
+
+
+def _ai_has_key():
+    """整条链上有没有可用 key —— platforms 写法把 key 放在平台块里，
+    顶层 AI_API_KEY 为空。只看顶层会在启动横幅里误报「未配 key / 不调 AI」，
+    而实际生成词时走的是链上那把 key（今天日志就是这样自相矛盾）。"""
+    if (AI_API_KEY or "").strip():
+        return True
+    try:
+        return any((p.get("api_key") or "").strip() for p in _ai_providers())
+    except Exception:
+        return False
+
+
+def _ai_first_key():
+    """链上第一把非空 key，给启动横幅脱敏显示用。"""
+    if (AI_API_KEY or "").strip():
+        return AI_API_KEY
+    try:
+        for p in _ai_providers():
+            if (p.get("api_key") or "").strip():
+                return p["api_key"]
+    except Exception:
+        pass
+    return AI_API_KEY
 
 
 def _p_label(p):
@@ -1895,7 +1920,7 @@ def generate_hotwords(accounts):
     n_direct = max(0, min(int(round(per * HOTWORD_DIRECT_RATIO)), per - 10))
     logger.info(f"🔤 每日搜索词：每账号 {per} 条（AI {per - n_direct} + 直采 {n_direct}），"
                 f"共 {len(names)} 个账号"
-                f"（{('模型 ' + AI_MODEL_LABEL) if AI_API_KEY else '未配 AI_API_KEY，走热搜'}）")
+                f"（{('模型 ' + AI_MODEL_LABEL) if _ai_has_key() else '未配 AI_API_KEY，走热搜'}）")
 
     t0 = time.time()
     mapping, meta = _build_word_mapping(names, per)
@@ -5887,16 +5912,17 @@ def main():
     logger.info(f"  搜索参数请查看「脚本猫-微软积分商城签到脚本」的 UserConfig 页面配置")
     if not AI_HOTWORDS_ENABLE:
         logger.info("  每日搜索词 = 关闭（AI_HOTWORDS_ENABLE=0，脚本走自己的热搜链路）")
-    elif AI_API_KEY:
+    elif _ai_has_key():
         src = "AI_CONFIG 整包" if AI_CONFIG_USED else "单项环境变量"
+        k = _ai_first_key()
         logger.info(f"  每日搜索词 = {AI_MODEL_LABEL} · 每账号 {AI_WORDS_PER_ACCOUNT} 条"
                     f"（失败/额度不足自动退回热搜词）")
         logger.info(f"    · 配置来源：{src}   接口 {AI_BASE_URL}   temperature={AI_TEMPERATURE}"
-                    f"   timeout={AI_TIMEOUT}s   key={AI_API_KEY[:5]}…{AI_API_KEY[-4:]}")
+                    f"   timeout={AI_TIMEOUT}s   key={k[:5]}…{k[-4:]}")
     else:
         logger.info("  每日搜索词 = 未配 AI_API_KEY（直接用热搜词，不调 AI）")
         if AI_CONFIG_USED:
-            logger.warning("    · AI_CONFIG 已解析，但里面没有 api_key 字段 → 仍然不调 AI")
+            logger.warning("    · AI_CONFIG 已解析，但整条链上没有 api_key → 仍然不调 AI")
 
     # 单实例保护：若已有同脚本的任务实例在运行，直接退出，避免两个任务
     # 并发启动同一批 profile → Chromium 报「Profile error occurred」/互相抢占。
