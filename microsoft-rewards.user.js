@@ -8819,7 +8819,10 @@ const __scBgKeepAlive = (function() {
        不开浏览器、不发任何请求。18 点后不休息，保证当天收完。
        改完下一次唤醒就生效，不用重装脚本。 */
     const SKIP_TAIL_HOUR = 18;        // 这个整点之后不再休息（必须正常做到底）
-    const ONESHOT_SLOT_MAX = 3;       // 交卷型散落在前 3 轮；第 4 轮起自动转为补漏轮
+    const ONESHOT_SLOT_MAX = 2;       // 交卷型散落在前 2 轮；第 3 轮起自动转为补漏轮
+    /* 为什么只给 2 档：一天轮数 = 搜索配额 ÷ 每轮约 6 次。配额 30 → 5 轮，但配额被人调小
+       （或当天提前做完）时可能只跑 2 轮，排到第 3 轮的项当天就永远轮不到（实测 200 天漏 185 天）。
+       收窄到 1~2 之后，只要当天跑了 2 轮就全覆盖；想要更散可自行改大，但要保证轮数够。 */
 
     const RoundPlan = {
         /* 满额预算：当天第一轮、收尾时段用它（一次清掉签到/月度/卡片这类交卷型任务） */
@@ -10366,7 +10369,8 @@ const __scBgKeepAlive = (function() {
                 if (signDoneToday) dueThisRound["签到"] = false;
                 const oneshotTodo = oneshotNames.filter(n => dueThisRound[n]);
                 const oneshotLater = RoundPlan.ONESHOT_KEYS.filter(n => !dueThisRound[n]);
-                Utils.log("🗓️", `交卷型（当天第 ${curRoundNo} 轮）：本轮做 ${oneshotTodo.join("、") || "无"}`
+                const catchup = curRoundNo > ONESHOT_SLOT_MAX;
+                Utils.log("🗓️", `交卷型（当天第 ${curRoundNo} 轮${catchup ? "·补漏轮，没做过的全补一遍" : ""}）：本轮做 ${oneshotTodo.join("、") || "无"}`
                     + (oneshotLater.length
                         ? `；${oneshotLater.map(n => `${n}→第${oneshotSlots[n]}轮`).join("、")} 等槽位`
                         : ""));
