@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.2.3
+// @version      1.3.1
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -105,6 +105,34 @@ Config:
         title: 自动检测授权码(手动运行一次，token状态无则手动授权)
         type: checkbox
         default: true
+    skipTailHour:
+        title: 轮间休息-这个整点之后不再休息(默认18，改成24=全天都休)
+        type: number
+        default: 18
+        min: 0
+        max: 24
+        unit: 点
+    restSlotsMin:
+        title: 轮间休息-跑完一轮最少停几个唤醒槽(1槽=30分钟，默认1)
+        type: number
+        default: 1
+        min: 0
+        max: 6
+        unit: 槽
+    restSlotsMax:
+        title: 轮间休息-跑完一轮最多停几个唤醒槽(默认3；两个值相同=固定休息时长)
+        type: number
+        default: 3
+        min: 0
+        max: 6
+        unit: 槽
+    oneshotWaitMin:
+        title: 交卷型任务最晚等待(分钟，默认300；从当天首轮算起超过这么久，槽位没到也一律开做)
+        type: number
+        default: 300
+        min: 30
+        max: 1440
+        unit: 分
 Tasks:
     sign:
         title: 每日签入
@@ -8785,6 +8813,124 @@ const __scBgKeepAlive = (function() {
 
     const ROUND_BUDGET_MS = 30 * 60 * 1000;
 
+    /* ══ 轮间休息（v1.3.1）══
+       一轮固定做满 30 分钟，不再压碎；节奏靠「跑完停几个唤醒槽」制造。
+       跑完掷 1~3 槽（可配），接下来每次唤醒只打一行日志就退出 ——
+       不开浏览器、不发任何请求。18 点后不休息，保证当天收完。
+       改完下一次唤醒就生效，不用重装脚本。 */
+    const SKIP_TAIL_HOUR = 18;        // 这个整点之后不再休息（必须正常做到底）
+    const ONESHOT_SLOT_MAX = 3;       // 交卷型散落在前 3 轮；第 4 轮起自动转为补漏轮
+
+    const RoundPlan = {
+        /* 满额预算：当天第一轮、收尾时段用它（一次清掉签到/月度/卡片这类交卷型任务） */
+        fullMs() { return ROUND_BUDGET_MS; },
+
+        /* 收尾时段：到这个整点后不再跳过，且按满额做。
+           Config.skipTailHour=24 表示全天都可跳（getHours() 永远 < 24）。 */
+        isTail(now = Date.now()) {
+            const raw = Number(GM_getValue("Config.skipTailHour", SKIP_TAIL_HOUR));
+            const hour = Number.isFinite(raw) ? raw : SKIP_TAIL_HOUR;
+            return new Date(now).getHours() >= hour;
+        },
+
+        /* 今天有没有真正跑过一轮（被跳过的槽位不算） */
+        workedToday() {
+            return (Number(GM_getValue("Config.lastWorkDay", 0)) || 0) === Utils.getTodayNum();
+        },
+
+        markWork() {
+            GM_setValue("Config.lastWorkDay", Utils.getTodayNum());
+            this.markRound();
+        },
+
+        /* ── 当日轮次计数 + 交卷型槽位 ──
+           交卷型任务（签到 / 月度计划 / 桌面专属 / 连签检测 / 每日活动 / 国际版 / 领分）
+           单项内部必须一口气跑完 —— 跨轮拆断会出现「交卷已受理但进度未推进」；
+           但轮次上可以完全打散：每项独立掷一个「当天第几轮开始做」，
+           散在各轮、允许同一轮撞上多项，不归类成段、不固定前后。
+           签到不参与随机，固定第 1 轮（防断签）。 */
+        ONESHOT_KEYS: ["月度计划", "桌面专属", "连签检测", "每日活动", "国际版每日活动", "领分"],
+
+        /* 当天第几轮（只数真正开跑的轮，被跳过的槽位不算；跨天自动回到 1） */
+        roundNo() {
+            const day = Number(GM_getValue("Config.roundNoDay", 0)) || 0;
+            if (day !== Utils.getTodayNum()) return 1;
+            return Math.max(1, Number(GM_getValue("Config.roundNo", 1)) || 1);
+        },
+
+        markRound() {
+            const today = Utils.getTodayNum();
+            const day = Number(GM_getValue("Config.roundNoDay", 0)) || 0;
+            if (day !== today) {
+                GM_setValue("Config.roundNoDay", today);
+                GM_setValue("Config.roundNo", 1);
+                GM_setValue("Config.roundFirstAt", Date.now());
+            } else {
+                const n = Math.max(1, Number(GM_getValue("Config.roundNo", 1)) || 1);
+                GM_setValue("Config.roundNo", n + 1);
+            }
+        },
+
+        /* 交卷型槽位表 {day, slots:{任务名:第几轮}}：每项独立掷 1~4 轮，一天只掷一次。
+           浏览器重启 / 脚本重载都不重掷，否则同一项一天里可能被安排到两个不同轮次。 */
+        oneshotSlots() {
+            const today = Utils.getTodayNum();
+            const raw = GM_getValue("Config.oneshotSlots", null);
+            if (raw && Number(raw.day) === today && raw.slots && typeof raw.slots === "object") return raw.slots;
+            const slots = {};
+            this.ONESHOT_KEYS.forEach(k => {
+                slots[k] = 1 + Math.floor(Math.random() * ONESHOT_SLOT_MAX);
+            });
+            GM_setValue("Config.oneshotSlots", { day: today, slots });
+            return slots;
+        },
+
+        /* 这一项今天该做了吗。只在抽中的那一轮做一次，做完这一轮就不再进候选。
+           兜底一律放开：第 4 轮起（补漏轮）、18 点后、等太久 —— 保证任何日子都不漏。
+           签到固定第 1 轮（当天签过由 signDate 挡住，不会重复查）。 */
+        oneshotDue(key, now = Date.now()) {
+            if (key === "签到") return true;
+            if (!this.ONESHOT_KEYS.includes(key)) return true;
+            const slot = Number(this.oneshotSlots()[key]) || 1;
+            const round = this.roundNo();
+            if (round === slot) return true;
+            if (round > ONESHOT_SLOT_MAX) return true;
+            if (this.isTail(now)) return true;
+            /* 时间兜底：槽位还没到但当天已经跑很久了，别再等轮次（防止轮次没走到就收工） */
+            const firstAt = Number(GM_getValue("Config.roundFirstAt", 0)) || 0;
+            const rawWait = Number(GM_getValue("Config.oneshotWaitMin", 300));
+            const cap = (Number.isFinite(rawWait) ? rawWait : 300) * 60000;
+            return firstAt > 0 && now - firstAt >= cap;
+        },
+
+        /* ── 轮间休息 ──
+           restSlots 是「接下来还要空几个唤醒槽」，跑完一轮才掷一次。
+           用槽数而不是时间戳：唤醒网格偶尔晚几十秒，按槽计不会越走越偏，
+           浏览器重启后也仍然按槽接着休。 */
+        rollRest() {
+            const rawLo = Number(GM_getValue("Config.restSlotsMin", 1));
+            const rawHi = Number(GM_getValue("Config.restSlotsMax", 3));
+            const lo = Math.max(0, Math.min(6, Number.isFinite(rawLo) ? rawLo : 1));
+            const hi = Math.max(0, Math.min(6, Number.isFinite(rawHi) ? rawHi : 3));
+            const a = Math.round(Math.min(lo, hi)), b = Math.round(Math.max(lo, hi));
+            return a + Math.floor(Math.random() * (b - a + 1));
+        },
+
+        setRest(n) { GM_setValue("Config.restSlots", Math.max(0, Math.round(Number(n) || 0))); },
+
+        restLeft() { return Math.max(0, Math.round(Number(GM_getValue("Config.restSlots", 0)) || 0)); },
+
+        /* 这一轮到底跑不跑：{skip, rest, why}，rest = 跳过之后还剩几个空槽。
+           一律开跑的情形：收尾时段（默认 18 点后）、今天的第一次真正运行。 */
+        decide(now = Date.now()) {
+            if (this.isTail(now)) return { skip: false, rest: 0, why: "收尾时段不休息" };
+            if (!this.workedToday()) return { skip: false, rest: 0, why: "今天第一轮不休息" };
+            const left = this.restLeft();
+            if (left > 0) return { skip: true, rest: left - 1, why: "休息槽未用完" };
+            return { skip: false, rest: 0, why: "休息结束，开跑" };
+        }
+    };
+
     const SEARCH_PACER = {
         /* 节拍：以 Config.span（默认 180 秒）为基准 ±15 秒浮动，按「本次已用掉多少」补齐，
            使间隔落在 span±15 秒（配 180 → 165~195 秒）。
@@ -10130,7 +10276,11 @@ const __scBgKeepAlive = (function() {
             const myRound = this.roundId;
             Sched.state("running");
             this.startHeartbeat();
-            const roundDeadline = this.runningSince + ROUND_BUDGET_MS;
+            /* 本轮预算：固定满额 30 分钟，不再压碎单轮。
+               做不完的（搜索配额、阅读条数）照旧交给下一轮，节奏完全由「轮间休息」控制。 */
+            const roundBudget = RoundPlan.fullMs();
+            const roundDeadline = this.runningSince + roundBudget;
+            let roundWorked = false;   // 真跑到任务阶段才置真：出口检测失败之类的提前返回不排休息
             try {
                 this.signTimes = 0;
                 this.readTimes = 0;
@@ -10200,10 +10350,34 @@ const __scBgKeepAlive = (function() {
                 } catch (_) {}
                 /* 今日任务数量报告：每天第一次真正开跑时发一次（zy.py 采集后发通知） */
                 try { await emitStartReport(); } catch (_) {}
-                await withRetry(() => this.doSign(), "签到");
-                await Utils.randomDelay();
+                /* 真正开跑了才记「今天跑过一轮」：出口检测失败、token 失效这类提前返回不算，
+                   否则下一轮会被误当成「不是首轮」而给短预算、还可能被跳过。 */
+                RoundPlan.markWork();
+                roundWorked = true;
+                /* 交卷型任务：每项一个独立的「当天第几轮」槽位，散着做。
+                   同一轮可以撞上多项（满额 30 分钟装得下），不等排期就不查接口。
+                   签到固定第 1 轮，当天签过就不再进候选。 */
+                const oneshotSlots = RoundPlan.oneshotSlots();
+                const curRoundNo = RoundPlan.roundNo();
+                const signDoneToday = Number(this.signDate) === Utils.getTodayNum();
+                const oneshotNames = ["签到"].concat(RoundPlan.ONESHOT_KEYS);
+                const dueThisRound = {};
+                oneshotNames.forEach(n => { dueThisRound[n] = RoundPlan.oneshotDue(n); });
+                if (signDoneToday) dueThisRound["签到"] = false;
+                const oneshotTodo = oneshotNames.filter(n => dueThisRound[n]);
+                const oneshotLater = RoundPlan.ONESHOT_KEYS.filter(n => !dueThisRound[n]);
+                Utils.log("🗓️", `交卷型（当天第 ${curRoundNo} 轮）：本轮做 ${oneshotTodo.join("、") || "无"}`
+                    + (oneshotLater.length
+                        ? `；${oneshotLater.map(n => `${n}→第${oneshotSlots[n]}轮`).join("、")} 等槽位`
+                        : ""));
+                if (dueThisRound["签到"]) {
+                    await withRetry(() => this.doSign(), "签到");
+                    await Utils.randomDelay();
+                }
                 const roundExpired = () => Date.now() > roundDeadline;
-                const skipByDeadline = name => Utils.log("🟡", `本轮已到 ${ROUND_BUDGET_MS / 60000} 分钟上限，${name}交给下一轮`);
+                const budgetMin = Math.max(1, Math.round(roundBudget / 60000));
+                const skipByDeadline = name => Utils.log("🟡", `本轮已到 ${budgetMin} 分钟上限，${name}交给下一轮`);
+                Utils.log("🎬", `本轮预算 ${budgetMin} 分钟满额（不再压碎，节奏由轮间休息控制）`);
                 let dailySetRes = null;
                 let intlDailyRes = null;
 
@@ -10222,10 +10396,12 @@ const __scBgKeepAlive = (function() {
                         await Utils.randomDelay();
                     } },
                     { name: "桌面专属", run: async () => {
+                        if (!dueThisRound["桌面专属"]) return;
                         await this.doDesktopWeekly();
                         await Utils.randomDelay();
                     } },
                     { name: "月度计划", run: async () => {
+                        if (!dueThisRound["月度计划"]) return;
                         await withRetry(() => this.doMonthlyPlan(), "月度计划");
                         await Utils.randomDelay();
                     } },
@@ -10242,15 +10418,18 @@ const __scBgKeepAlive = (function() {
                         await withRetry(() => this.doSearch(roundDeadline), "搜索");
                     } },
                     { name: "连签检测", run: async () => {
+                        if (!dueThisRound["连签检测"]) return;
                         await withRetry(() => this.doStreak(), "连签检测");
                     } },
                     { name: "每日活动", run: async () => {
+                        if (!dueThisRound["每日活动"]) return;
                         if (roundExpired()) { skipByDeadline("每日活动"); return; }
                         Utils.log("📅", "开始执行每日活动任务...");
                         await Utils.randomDelay();
                         dailySetRes = await withRetry(() => this.doDailySet(roundDeadline), "每日活动");
                     } },
                     { name: "国际版每日活动", run: async () => {
+                        if (!dueThisRound["国际版每日活动"]) return;
                         /* 必应面板里那 5 张卡，纯接口完成，不占 CDP 也不开标签页 */
                         if (!Utils.taskOn("Tasks.intlDaily")) {
                             Utils.log("  ", "国际版每日活动已关闭（任务开关）");
@@ -10273,15 +10452,17 @@ const __scBgKeepAlive = (function() {
                         Utils.log("🔴", `${t.name} 执行异常：${e && e.message ? e.message : e}`);
                     }
                 }
-                try {
-                    await this.doClaimPoints();
-                } catch (e) {
-                    if (e && e.regionBlocked) throw e;
-                    Utils.log("🟡", `领取积分执行异常: ${e.message}`);
+                if (dueThisRound["领分"]) {
+                    try {
+                        await this.doClaimPoints();
+                    } catch (e) {
+                        if (e && e.regionBlocked) throw e;
+                        Utils.log("🟡", `领取积分执行异常: ${e.message}`);
+                    }
                 }
                 if (roundExpired()) {
                     skipByDeadline("二次扫描");
-                } else {
+                } else if (dueThisRound["领分"]) {
                     Utils.log("🔄", "二次扫描：检查是否有新解锁的卡片...");
                     await Utils.randomDelay(3000, 8000);
                     const newCards = await API.discoverCards();
@@ -10600,6 +10781,16 @@ const __scBgKeepAlive = (function() {
                 /* 被强制收尾后可能已经有新的一轮接上来了：
                    旧轮的 finally 不能把新一轮的 running/锁/阶段清掉。 */
                 if (myRound === this.roundId) {
+                    /* 跑完掷下一段休息：接下来每个空槽只打一行日志就退出，不开浏览器。
+                       18 点后的唤醒由 decide 直接放行，这里的值不会被用上。
+                       没走到任务阶段（出口检测失败、时段外）不排休息，下一轮立刻重试。 */
+                    if (roundWorked) {
+                        const restSlots = RoundPlan.rollRest();
+                        RoundPlan.setRest(restSlots);
+                        if (restSlots > 0) {
+                            Utils.log("💤", `本轮结束，空 ${restSlots} 个唤醒槽（约 ${restSlots * CRON_WAKE_MS / 60000} 分钟）再开下一轮`);
+                        }
+                    }
                     this.finishRound("");
                 } else {
                     Utils.log("🟡", "上一轮的收尾被跳过（已经由更新的那一轮接管）");
@@ -11511,6 +11702,18 @@ const __scBgKeepAlive = (function() {
                 this.resetRoundState("");
             }
 
+            /* ⑥b 轮间休息闸门（v1.3.1）：这一轮到底跑不跑。
+               跳过 = 只写心跳、打一行日志就退出：不开标签页、不发任何请求、不认领。
+               收尾时段（默认 18 点后）和当天第一轮一律放行。 */
+            const sd = RoundPlan.decide(now);
+            if (sd.skip) {
+                RoundPlan.setRest(sd.rest);
+                GM_setValue("Config.cronLastRun", now);
+                this.state("idle");
+                Utils.log("💤", `轮间休息中（还剩 ${sd.rest} 个唤醒槽，约 ${sd.rest * CRON_WAKE_MS / 60000} 分钟）：不打开浏览器、不发任何请求`);
+                return { ran: false, reason: "rest" };
+            }
+
             /* ⑦ 随机等 0~5 分钟再开跑：唤醒在整 30 分钟刻度上，
                起跑错开后实际间隔落在 30~35 分钟，不像定时器那样准点。 */
             const waitMs = Utils.randomRange(0, CRON_JITTER);
@@ -11781,6 +11984,11 @@ const __scBgKeepAlive = (function() {
         const phaseText = { claimed: "已触发，等待执行", waiting: "等待延时结束", running: "正在执行", done: "上一轮已完成", idle: "空闲" };
         const lastAct = st ? Math.max(Number(st.at) || 0, Number(st.aliveAt) || 0) : 0;
         let text = "🕒 定时调度状态\n\n";
+        const rsMin = Number(GM_getValue("Config.restSlotsMin", 1));
+        const rsMax = Number(GM_getValue("Config.restSlotsMax", 3));
+        const sHourRaw = Number(GM_getValue("Config.skipTailHour", SKIP_TAIL_HOUR));
+        const sHour = Number.isFinite(sHourRaw) ? sHourRaw : SKIP_TAIL_HOUR;
+        const restNow = RoundPlan.restLeft();
         const wcfg = Sched.winCfg();
         text += `运行时段：${wcfg.allDay
             ? "全天不限（开始=结束，已关闭时段限制）"
@@ -11788,7 +11996,18 @@ const __scBgKeepAlive = (function() {
         text += `当前状态：${Sched.inWindow(now) ? "✅ 在运行时段内" : "🌙 时段外，窗口内不会开新的一轮"}\n`;
         text += `唤醒节拍：每 ${CRON_WAKE_MS / 60000} 分钟一次（@crontab），一次唤醒跑一轮\n`;
         text += `开跑偏移：唤醒后随机等 0~${Math.round(CRON_JITTER / 60000)} 分钟再开跑（错开整点）\n`;
-        text += "任务顺序：签到固定最前、领分/二次扫描/Edge 固定最后；中间 8 项按「账号端口+本轮时刻」打乱，"
+        text += `单轮预算：${ROUND_BUDGET_MS / 60000} 分钟满额（不压碎单轮；做不完的交给下一轮）\n`;
+        text += `轮间休息：跑完掷 ${rsMin}~${rsMax} 个唤醒槽（${rsMin * CRON_WAKE_MS / 60000}~${rsMax * CRON_WAKE_MS / 60000} 分钟）再开下一轮，${sHour} 点后不再休息`
+            + `${restNow > 0 ? `（当前还剩 ${restNow} 个槽，约 ${restNow * CRON_WAKE_MS / 60000} 分钟）` : ""}\n`;
+        {
+            const oSlots = RoundPlan.oneshotSlots();
+            const oWait = Number(GM_getValue("Config.oneshotWaitMin", 300));
+            text += `交卷型槽位：当天第 ${RoundPlan.roundNo()} 轮；签到 第1轮（固定） · `
+                + RoundPlan.ONESHOT_KEYS.map(k => `${k} 第${oSlots[k]}轮`).join(" · ")
+                + `\n  （每项独立随机、允许同一轮撞上多项；槽位没到就不查接口，单项内部一次跑完、不跨轮拆断；`
+                + `超过 ${Number.isFinite(oWait) ? oWait : 300} 分钟没到槽位也一律开做）\n`;
+        }
+        text += "任务顺序：签到排最前（可能被排期跳过）、领分/二次扫描/Edge 固定最后；中间 8 项按「账号端口+本轮时刻」打乱，"
             + "每个账号不同、每 30 分钟重掷（详见每轮的 🎲 日志）\n";
         text += `最近结束：${Sched.fmt(last)}\n`;
         text += `下次 cron 唤醒：${Sched.fmt(next)}（约 ${Math.max(0, Math.ceil((next - now) / 60000))} 分钟后）\n`;
