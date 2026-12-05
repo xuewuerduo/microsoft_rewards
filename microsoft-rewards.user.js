@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.1
+// @version      1.3.2
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -126,6 +126,20 @@ Config:
         min: 0
         max: 6
         unit: 槽
+    searchRoundMax:
+        title: 分轮-单轮搜索份数上限(默认7次；剩余多时每轮至少2次，掷到0=本轮完全不搜)
+        type: number
+        default: 7
+        min: 1
+        max: 15
+        unit: 次
+    readRoundMax:
+        title: 分轮-单轮阅读篇数上限(默认4篇；剩余多时每轮至少1篇，掷到0=本轮完全不读)
+        type: number
+        default: 4
+        min: 1
+        max: 10
+        unit: 篇
     oneshotWaitMin:
         title: 交卷型任务最晚等待(分钟，默认300；从当天首轮算起超过这么久，槽位没到也一律开做)
         type: number
@@ -8819,10 +8833,10 @@ const __scBgKeepAlive = (function() {
        不开浏览器、不发任何请求。18 点后不休息，保证当天收完。
        改完下一次唤醒就生效，不用重装脚本。 */
     const SKIP_TAIL_HOUR = 18;        // 这个整点之后不再休息（必须正常做到底）
-    const ONESHOT_SLOT_MAX = 2;       // 交卷型散落在前 2 轮；第 3 轮起自动转为补漏轮
-    /* 为什么只给 2 档：一天轮数 = 搜索配额 ÷ 每轮约 6 次。配额 30 → 5 轮，但配额被人调小
-       （或当天提前做完）时可能只跑 2 轮，排到第 3 轮的项当天就永远轮不到（实测 200 天漏 185 天）。
-       收窄到 1~2 之后，只要当天跑了 2 轮就全覆盖；想要更散可自行改大，但要保证轮数够。 */
+    const ONESHOT_SLOT_MAX = 4;       // 交卷型散落在前 4 轮；第 5 轮起自动转为补漏轮
+    /* 为什么能从 1~2 放回 1~4：v1.3.1 时每轮都把搜索配额吃满（约 6 次），30 次只有 5 轮，
+       排到第 3 轮的项在配额偏小的日子轮不到。v1.3.2 起每轮只做随机份额（约 3~7 次），
+       轮数稳定在 6~7 轮，1~4 的槽位有充足余量；第 5 轮起仍是补漏轮兜底。 */
 
     const RoundPlan = {
         /* 满额预算：当天第一轮、收尾时段用它（一次清掉签到/月度/卡片这类交卷型任务） */
@@ -8888,15 +8902,37 @@ const __scBgKeepAlive = (function() {
             return slots;
         },
 
-        /* 这一项今天该做了吗。只在抽中的那一轮做一次，做完这一轮就不再进候选。
-           兜底一律放开：第 4 轮起（补漏轮）、18 点后、等太久 —— 保证任何日子都不漏。
+        /* 当天已交卷的项 {day, keys}。为什么需要它：槽位放宽到 1~4 轮后，
+           「到点那一轮」有可能被本轮预算截断（任务排在洗牌后的末尾），
+           只按 round === slot 判定就会一直漏到补漏轮。改成 round >= slot 都可以重试，
+           再用这张表保证「做成过一次就不再进候选」，不会每轮白查接口。 */
+        oneshotDone(key) {
+            const today = Utils.getTodayNum();
+            const raw = GM_getValue("Config.oneshotDone", null);
+            if (!raw || Number(raw.day) !== today || !raw.keys) return false;
+            return !!raw.keys[key];
+        },
+
+        markOneshotDone(key) {
+            const today = Utils.getTodayNum();
+            const raw = GM_getValue("Config.oneshotDone", null);
+            const box = (raw && Number(raw.day) === today && raw.keys) ? raw : { day: today, keys: {} };
+            box.keys[key] = 1;
+            GM_setValue("Config.oneshotDone", box);
+        },
+
+        /* 这一项今天该做了吗。只在抽中的那一轮做一次，做成后 markOneshotDone 挡住后面几轮。
+           兜底一律放开：越过槽位、第 5 轮起（补漏轮）、18 点后、等太久 —— 保证任何日子都不漏。
            签到固定第 1 轮（当天签过由 signDate 挡住，不会重复查）。 */
         oneshotDue(key, now = Date.now()) {
             if (key === "签到") return true;
             if (!this.ONESHOT_KEYS.includes(key)) return true;
+            if (this.oneshotDone(key)) return false;
+            /* 搜索已经做完 → 当天剩余的全是交卷型，不再等槽位（标记由轮次收尾写入） */
+            if (Number(GM_getValue("Config.oneshotForceDay", 0)) === Utils.getTodayNum()) return true;
             const slot = Number(this.oneshotSlots()[key]) || 1;
             const round = this.roundNo();
-            if (round === slot) return true;
+            if (round >= slot) return true;
             if (round > ONESHOT_SLOT_MAX) return true;
             if (this.isTail(now)) return true;
             /* 时间兜底：槽位还没到但当天已经跑很久了，别再等轮次（防止轮次没走到就收工） */
@@ -8904,6 +8940,47 @@ const __scBgKeepAlive = (function() {
             const rawWait = Number(GM_getValue("Config.oneshotWaitMin", 300));
             const cap = (Number.isFinite(rawWait) ? rawWait : 300) * 60000;
             return firstAt > 0 && now - firstAt >= cap;
+        },
+
+        /* ── 本轮份额（v1.3.2）──
+           以前每轮都「能塞多少塞多少」：搜索 20 分钟窗口 × 3 分钟节拍 = 每轮约 6 次，
+           30 次配额 5 轮清空；阅读 8 分钟窗口每轮 4~5 篇，10 篇 2 轮清空。
+           于是前两轮挤满、第 3 轮之后只剩搜索，看着就是一个接一个地做完。
+           现在每轮开跑前先掷「本轮最多做几次」，做完就收手，剩余留给后面的轮；
+           份额按「剩余量」自适应，避免掷得一直很小把任务拖到半夜。
+           一律做满：收尾时段（默认 18 点后）、剩余已经不多（一轮能清掉）。
+           searchShare/readShare 返回 0 表示本轮完全不碰这一项。 */
+        _share(remain, lo, hi) {
+            const n = Math.max(0, Math.floor(Number(remain) || 0));
+            if (!(n > 0)) return 0;
+            if (this.isTail()) return n;
+            const a = Math.max(0, Math.min(n, Math.round(lo)));
+            const b = Math.max(a, Math.min(n, Math.round(hi)));
+            return a + Math.floor(Math.random() * (b - a + 1));
+        },
+
+        /* 本轮搜索份额（单位：次，按「每 3 分约 1 次」折算后的剩余次数）。
+           剩余多时至少 2 次（掷到 0 会把 30 次拖成十几轮），最多 7 次；
+           剩余少于 12 次才允许掷到 0/1，此时任务本身快收尾了。 */
+        searchShare(remain) {
+            const n = Math.max(0, Math.floor(Number(remain) || 0));
+            if (!(n > 0)) return 0;
+            if (this.isTail()) return n;
+            const hiRaw = Number(GM_getValue("Config.searchRoundMax", 7));
+            const hi = Number.isFinite(hiRaw) ? Math.max(1, Math.min(15, hiRaw)) : 7;
+            const lo = n > 12 ? 2 : 0;
+            return this._share(n, lo, hi);
+        },
+
+        /* 本轮阅读份额（单位：篇）。0~4 篇，允许掷到 0（本轮完全不读）。
+           一天上限 10 篇，单轮 8 分钟窗口最多也就 5 篇，所以 4 已经是「做满」。 */
+        readShare(remain) {
+            const n = Math.max(0, Math.floor(Number(remain) || 0));
+            if (!(n > 0)) return 0;
+            if (this.isTail()) return n;
+            const hiRaw = Number(GM_getValue("Config.readRoundMax", 4));
+            const hi = Number.isFinite(hiRaw) ? Math.max(1, Math.min(10, hiRaw)) : 4;
+            return this._share(n, 0, hi);
         },
 
         /* ── 轮间休息 ──
@@ -9386,16 +9463,23 @@ const __scBgKeepAlive = (function() {
             const pointsPerArticle = 3;
             const maxPerDay = 10;
             const target = Math.min(Math.max(Math.ceil((max - cur) / pointsPerArticle), 1), maxPerDay);
-            Utils.log("📖", `今日还可阅读 ${target} 篇（上限 ${maxPerDay} 篇/天，每篇约 ${pointsPerArticle} 分）`);
+            /* 本轮阅读份额：掷 0~4 篇，做完就收手，剩下的留给后面的轮。
+               一天只有 10 篇，全在头两轮读完的话，后面几轮就只剩搜索了。 */
+            const share = RoundPlan.readShare(target);
+            Utils.log("📖", `今日还可阅读 ${target} 篇（上限 ${maxPerDay} 篇/天，每篇约 ${pointsPerArticle} 分），${share >= target ? "本轮做满" : `本轮份额 ${share} 篇`}`);
+            if (!(share > 0)) {
+                Utils.log("🎲", `本轮阅读份额掷到 0（还剩 ${target} 篇，留给后面的轮）；本轮跳过阅读`);
+                return;
+            }
             let gap = SEARCH_PACER.readGap();
             const readCap = Date.now() + 8 * 60 * 1000;
             const readDeadline = (Number(roundDeadline) || 0) > 0 ? Math.min(Number(roundDeadline), readCap) : readCap;
             let successCount = 0;
             let stagnant = 0;
-            for (let i = 0; i < target; i++) {
+            for (let i = 0; i < share; i++) {
                 this.tick();
                 if (!SEARCH_PACER.fits(readDeadline, gap)) {
-                    Utils.log("🟡", `阅读到点交班，还剩 ${target - i} 篇交给下一轮（当前节拍 ${Math.round(gap / 1000)} 秒）`);
+                    Utils.log("🟡", `阅读到点交班，还剩 ${share - i} 篇交给下一轮（当前节拍 ${Math.round(gap / 1000)} 秒）`);
                     break;
                 }
                 await SEARCH_PACER.beat(gap);
@@ -9412,17 +9496,17 @@ const __scBgKeepAlive = (function() {
                         successCount++;
                         stagnant = 0;
                         cur = after.progress;
-                        Utils.log("📖", `阅读文章 ${i + 1}/${target} +${gained}积分（${cur}/${max}）`);
+                        Utils.log("📖", `阅读文章 ${i + 1}/${share} +${gained}积分（${cur}/${max}）`);
                     } else {
                         stagnant++;
-                        Utils.log("🟡", `阅读文章 ${i + 1}/${target} 未计入进度（${after.progress}/${after.max}）`);
+                        Utils.log("🟡", `阅读文章 ${i + 1}/${share} 未计入进度（${after.progress}/${after.max}）`);
                     }
                 } else if (result && result.points > 0) {
                     advanced = true;
                     successCount++;
                     stagnant = 0;
                     cur += result.points;
-                    Utils.log("📖", `阅读文章 ${i + 1}/${target} +${result.points}积分（进度查询失败，按返回值统计）`);
+                    Utils.log("📖", `阅读文章 ${i + 1}/${share} +${result.points}积分（进度查询失败，按返回值统计）`);
                 } else {
                     stagnant++;
                     if (!result) {
@@ -9701,7 +9785,15 @@ const __scBgKeepAlive = (function() {
             let peakGap = gap;
             let lastStart = 0;
             const needed = Math.max(1, Math.ceil((max - progress) / 3));
-            const attemptCap = Math.min(SEARCH_PACER.MAX_ATTEMPTS, Math.max(12, needed * 2));
+            /* 本轮份额：不再「能搜多少搜多少」，掷一个 2~7 次的本轮上限，
+               做完就收手，剩下的留给后面的轮 —— 这样 30 次会被摊到 6~7 轮，
+               而不是前 5 轮一个接一个地搜完。掷到 0 = 本轮完全不碰搜索。 */
+            const share = RoundPlan.searchShare(needed);
+            if (!(share > 0)) {
+                Utils.log("🎲", `本轮搜索份额掷到 0（还有 ${needed} 次没做，留给后面的轮）；本轮跳过搜索`);
+                return;
+            }
+            const attemptCap = Math.min(SEARCH_PACER.MAX_ATTEMPTS, Math.max(4, share * 2));
             let attempts = 0, credits = 0, sinceCredit = 0, verifyFails = 0, streakNoCredit = 0;
             let lastCreditAt = startedAt;
             /* 总积分基线：只在「PC 计数器读不到」时用作第二判据（见下面的兜底分支）。
@@ -9715,7 +9807,7 @@ const __scBgKeepAlive = (function() {
             RewardsAuto.usedQueries = usedQueries;   // 给话题链用：链里已搜过的词直接跳过，不打断链
             const pickPoolWord = () => RewardsAuto.searchPool[Utils.randomRange(0, RewardsAuto.searchPool.length - 1)];
 
-            Utils.log("🔍", `单轮搜索 ${deadlineMin} 分钟（到点交班，未做完的配额留到下一次定时唤醒），间隔 ${Math.round(gap / 1000)}±${SEARCH_PACER.JITTER_MS / 1000} 秒，还差 ${Math.max(0, max - progress)} 分（约 ${needed} 次搜索）`);
+            Utils.log("🔍", `单轮搜索 ${deadlineMin} 分钟，${share >= needed ? "本轮做满（收尾时段/剩余不多，不再分份额）" : `本轮份额 ${share} 次（还差约 ${needed} 次，余下留给后面的轮）`}，间隔 ${Math.round(gap / 1000)}±${SEARCH_PACER.JITTER_MS / 1000} 秒，还差 ${Math.max(0, max - progress)} 分`);
 
             while (attempts < attemptCap && Date.now() < hardDeadline) {
                 /* 每轮搜索前确认这一轮还活着（超时就抛错退出，锁被接管也退出） */
@@ -10368,12 +10460,14 @@ const __scBgKeepAlive = (function() {
                 oneshotNames.forEach(n => { dueThisRound[n] = RoundPlan.oneshotDue(n); });
                 if (signDoneToday) dueThisRound["签到"] = false;
                 const oneshotTodo = oneshotNames.filter(n => dueThisRound[n]);
-                const oneshotLater = RoundPlan.ONESHOT_KEYS.filter(n => !dueThisRound[n]);
+                const oneshotFinished = RoundPlan.ONESHOT_KEYS.filter(n => RoundPlan.oneshotDone(n));
+                const oneshotLater = RoundPlan.ONESHOT_KEYS.filter(n => !dueThisRound[n] && !RoundPlan.oneshotDone(n));
                 const catchup = curRoundNo > ONESHOT_SLOT_MAX;
                 Utils.log("🗓️", `交卷型（当天第 ${curRoundNo} 轮${catchup ? "·补漏轮，没做过的全补一遍" : ""}）：本轮做 ${oneshotTodo.join("、") || "无"}`
                     + (oneshotLater.length
                         ? `；${oneshotLater.map(n => `${n}→第${oneshotSlots[n]}轮`).join("、")} 等槽位`
-                        : ""));
+                        : "")
+                    + (oneshotFinished.length ? `；已完成 ${oneshotFinished.join("、")}` : ""));
                 if (dueThisRound["签到"]) {
                     await withRetry(() => this.doSign(), "签到");
                     await Utils.randomDelay();
@@ -10402,11 +10496,13 @@ const __scBgKeepAlive = (function() {
                     { name: "桌面专属", run: async () => {
                         if (!dueThisRound["桌面专属"]) return;
                         await this.doDesktopWeekly();
+                        RoundPlan.markOneshotDone("桌面专属");
                         await Utils.randomDelay();
                     } },
                     { name: "月度计划", run: async () => {
                         if (!dueThisRound["月度计划"]) return;
                         await withRetry(() => this.doMonthlyPlan(), "月度计划");
+                        RoundPlan.markOneshotDone("月度计划");
                         await Utils.randomDelay();
                     } },
                     { name: "活动卡片", run: async () => {
@@ -10424,6 +10520,7 @@ const __scBgKeepAlive = (function() {
                     { name: "连签检测", run: async () => {
                         if (!dueThisRound["连签检测"]) return;
                         await withRetry(() => this.doStreak(), "连签检测");
+                        RoundPlan.markOneshotDone("连签检测");
                     } },
                     { name: "每日活动", run: async () => {
                         if (!dueThisRound["每日活动"]) return;
@@ -10431,6 +10528,7 @@ const __scBgKeepAlive = (function() {
                         Utils.log("📅", "开始执行每日活动任务...");
                         await Utils.randomDelay();
                         dailySetRes = await withRetry(() => this.doDailySet(roundDeadline), "每日活动");
+                        RoundPlan.markOneshotDone("每日活动");
                     } },
                     { name: "国际版每日活动", run: async () => {
                         if (!dueThisRound["国际版每日活动"]) return;
@@ -10442,6 +10540,7 @@ const __scBgKeepAlive = (function() {
                         if (roundExpired()) { skipByDeadline("国际版每日活动"); return; }
                         await Utils.randomDelay();
                         intlDailyRes = await this.doIntlDaily(roundDeadline);
+                        RoundPlan.markOneshotDone("国际版每日活动");
                     } }
                 ];
                 const orderSeed = `${CDP.PORT}@${this.runningSince}`;
@@ -10459,6 +10558,7 @@ const __scBgKeepAlive = (function() {
                 if (dueThisRound["领分"]) {
                     try {
                         await this.doClaimPoints();
+                        RoundPlan.markOneshotDone("领分");
                     } catch (e) {
                         if (e && e.regionBlocked) throw e;
                         Utils.log("🟡", `领取积分执行异常: ${e.message}`);
@@ -10785,6 +10885,16 @@ const __scBgKeepAlive = (function() {
                 /* 被强制收尾后可能已经有新的一轮接上来了：
                    旧轮的 finally 不能把新一轮的 running/锁/阶段清掉。 */
                 if (myRound === this.roundId) {
+                    /* 兜底：本轮结束时如果搜索配额已经做完，说明今天剩下的就是交卷型了。
+                       这时给当天挂一个「全放开」标记 —— 不再按槽位等轮次，下一轮把所有没做的交卷型一次补齐。
+                       不加这条，配额偏小（当天只跑 2 轮）时，排在槽位 3~4 的项会一直等到明天。 */
+                    if (roundWorked) {
+                        const pcDone = Number(RewardsAuto.state.pcMax) > 0
+                            && Number(RewardsAuto.state.pcProgress) >= Number(RewardsAuto.state.pcMax);
+                        if (pcDone && !RoundPlan.ONESHOT_KEYS.every(k => RoundPlan.oneshotDone(k))) {
+                            GM_setValue("Config.oneshotForceDay", Utils.getTodayNum());
+                        }
+                    }
                     /* 跑完掷下一段休息：接下来每个空槽只打一行日志就退出，不开浏览器。
                        18 点后的唤醒由 decide 直接放行，这里的值不会被用上。
                        没走到任务阶段（出口检测失败、时段外）不排休息，下一轮立刻重试。 */
@@ -12004,12 +12114,18 @@ const __scBgKeepAlive = (function() {
         text += `轮间休息：跑完掷 ${rsMin}~${rsMax} 个唤醒槽（${rsMin * CRON_WAKE_MS / 60000}~${rsMax * CRON_WAKE_MS / 60000} 分钟）再开下一轮，${sHour} 点后不再休息`
             + `${restNow > 0 ? `（当前还剩 ${restNow} 个槽，约 ${restNow * CRON_WAKE_MS / 60000} 分钟）` : ""}\n`;
         {
+            const srMax = Number(GM_getValue("Config.searchRoundMax", 7));
+            const rdMax = Number(GM_getValue("Config.readRoundMax", 4));
+            text += `分轮份额：搜索 每轮 2~${Number.isFinite(srMax) ? srMax : 7} 次、阅读 每轮 1~${Number.isFinite(rdMax) ? rdMax : 4} 篇（各自独立掷骰，掷到 0 = 本轮完全不碰）\n`
+                + `  （不再「一轮能塞多少塞多少」，30 次搜索被摊到 6~7 轮而不是 5 轮做完；${sHour} 点后一律做满）\n`;
+        }
+        {
             const oSlots = RoundPlan.oneshotSlots();
             const oWait = Number(GM_getValue("Config.oneshotWaitMin", 300));
             text += `交卷型槽位：当天第 ${RoundPlan.roundNo()} 轮；签到 第1轮（固定） · `
                 + RoundPlan.ONESHOT_KEYS.map(k => `${k} 第${oSlots[k]}轮`).join(" · ")
                 + `\n  （每项独立随机、允许同一轮撞上多项；槽位没到就不查接口，单项内部一次跑完、不跨轮拆断；`
-                + `超过 ${Number.isFinite(oWait) ? oWait : 300} 分钟没到槽位也一律开做）\n`;
+                + `第 ${ONESHOT_SLOT_MAX + 1} 轮起补漏、超过 ${Number.isFinite(oWait) ? oWait : 300} 分钟没到槽位也一律开做）\n`;
         }
         text += "任务顺序：签到排最前（可能被排期跳过）、领分/二次扫描/Edge 固定最后；中间 8 项按「账号端口+本轮时刻」打乱，"
             + "每个账号不同、每 30 分钟重掷（详见每轮的 🎲 日志）\n";
