@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.2
+// @version      1.3.3
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -113,30 +113,30 @@ Config:
         max: 24
         unit: 点
     restSlotsMin:
-        title: 轮间休息-跑完一轮最少停几个唤醒槽(1槽=30分钟，默认1)
+        title: 轮间休息-跑完一轮最少停几个唤醒槽(1槽=30分钟，默认0=至少不停)
+        type: number
+        default: 0
+        min: 0
+        max: 6
+        unit: 槽
+    restSlotsMax:
+        title: 轮间休息-跑完一轮最多停几个唤醒槽(默认1；两个值相同=固定休息时长)
         type: number
         default: 1
         min: 0
         max: 6
         unit: 槽
-    restSlotsMax:
-        title: 轮间休息-跑完一轮最多停几个唤醒槽(默认3；两个值相同=固定休息时长)
-        type: number
-        default: 3
-        min: 0
-        max: 6
-        unit: 槽
     searchRoundMax:
-        title: 分轮-单轮搜索份数上限(默认7次；剩余多时每轮至少2次，掷到0=本轮完全不搜)
+        title: 分轮-单轮搜索份数上限(默认4次；剩余多时每轮至少2次，掷到0=本轮完全不搜)
         type: number
-        default: 7
+        default: 4
         min: 1
         max: 15
         unit: 次
     readRoundMax:
-        title: 分轮-单轮阅读篇数上限(默认4篇；剩余多时每轮至少1篇，掷到0=本轮完全不读)
+        title: 分轮-单轮阅读篇数上限(默认2篇；允许掷到0=本轮完全不读)
         type: number
-        default: 4
+        default: 2
         min: 1
         max: 10
         unit: 篇
@@ -315,6 +315,29 @@ const __scBgKeepAlive = (function() {
         try {
             if (GM_getValue(KEY, false)) return;
             try { GM_setValue("Tasks.desktopWeekly", true); } catch (_) {}
+            try { GM_setValue(KEY, true); } catch (_) {}
+        } catch (_) {}
+    })();
+
+    /* 一次性策略落地（v1.3.3）：分轮参数调到「更细颗粒」。
+       1.3.2 的默认是 搜索 7 次 / 阅读 4 篇 / 休息 1~3 槽，一轮吃得很满（约 4.5 次搜索、2 篇阅读）。
+       改成 搜索 4 次 / 阅读 2 篇 / 休息 0~1 槽：轮数从 5~6 变成 9~10，每轮只做 3 次左右搜索，
+       「做一阵、停一阵」的颗粒明显更细。总时长基本不变（周期由格点对齐决定）。
+       只在值仍是旧默认时才改写 —— 用户手动调过的数字不碰；带独立标记，只跑一次。 */
+    (() => {
+        const KEY = "Config.policyApplied.v133";
+        try {
+            if (GM_getValue(KEY, false)) return;
+            const fixOld = (k, oldV, newV) => {
+                const cur = GM_getValue(k, null);
+                if (cur !== null && Number(cur) === oldV) {
+                    try { GM_setValue(k, newV); } catch (_) {}
+                }
+            };
+            fixOld("Config.searchRoundMax", 7, 4);
+            fixOld("Config.readRoundMax", 4, 2);
+            fixOld("Config.restSlotsMin", 1, 0);
+            fixOld("Config.restSlotsMax", 3, 1);
             try { GM_setValue(KEY, true); } catch (_) {}
         } catch (_) {}
     })();
@@ -8946,8 +8969,9 @@ const __scBgKeepAlive = (function() {
            以前每轮都「能塞多少塞多少」：搜索 20 分钟窗口 × 3 分钟节拍 = 每轮约 6 次，
            30 次配额 5 轮清空；阅读 8 分钟窗口每轮 4~5 篇，10 篇 2 轮清空。
            于是前两轮挤满、第 3 轮之后只剩搜索，看着就是一个接一个地做完。
-           现在每轮开跑前先掷「本轮最多做几次」，做完就收手，剩余留给后面的轮；
-           份额按「剩余量」自适应，避免掷得一直很小把任务拖到半夜。
+           现在每轮开跑前先掷「本轮最多做几次」，做完就收手，剩余留给后面的轮。
+           v1.3.3 把默认份额收窄到 搜索 2~4 次 / 阅读 0~2 篇（原来是 2~7 / 0~4）：
+           一轮活儿更少、轮数更多（5~6 轮 → 9~10 轮），颗粒更细。
            一律做满：收尾时段（默认 18 点后）、剩余已经不多（一轮能清掉）。
            searchShare/readShare 返回 0 表示本轮完全不碰这一项。 */
         _share(remain, lo, hi) {
@@ -8960,26 +8984,26 @@ const __scBgKeepAlive = (function() {
         },
 
         /* 本轮搜索份额（单位：次，按「每 3 分约 1 次」折算后的剩余次数）。
-           剩余多时至少 2 次（掷到 0 会把 30 次拖成十几轮），最多 7 次；
+           剩余多时至少 2 次（掷到 0 会把 30 次拖成十几轮），最多 4 次（searchRoundMax）；
            剩余少于 12 次才允许掷到 0/1，此时任务本身快收尾了。 */
         searchShare(remain) {
             const n = Math.max(0, Math.floor(Number(remain) || 0));
             if (!(n > 0)) return 0;
             if (this.isTail()) return n;
-            const hiRaw = Number(GM_getValue("Config.searchRoundMax", 7));
-            const hi = Number.isFinite(hiRaw) ? Math.max(1, Math.min(15, hiRaw)) : 7;
+            const hiRaw = Number(GM_getValue("Config.searchRoundMax", 4));
+            const hi = Number.isFinite(hiRaw) ? Math.max(1, Math.min(15, hiRaw)) : 4;
             const lo = n > 12 ? 2 : 0;
             return this._share(n, lo, hi);
         },
 
-        /* 本轮阅读份额（单位：篇）。0~4 篇，允许掷到 0（本轮完全不读）。
-           一天上限 10 篇，单轮 8 分钟窗口最多也就 5 篇，所以 4 已经是「做满」。 */
+        /* 本轮阅读份额（单位：篇）。0~2 篇（readRoundMax），允许掷到 0（本轮完全不读）。
+           一天上限 10 篇；份额压到 2 篇后大约 5~8 轮摊完，不会头两轮就读光。 */
         readShare(remain) {
             const n = Math.max(0, Math.floor(Number(remain) || 0));
             if (!(n > 0)) return 0;
             if (this.isTail()) return n;
-            const hiRaw = Number(GM_getValue("Config.readRoundMax", 4));
-            const hi = Number.isFinite(hiRaw) ? Math.max(1, Math.min(10, hiRaw)) : 4;
+            const hiRaw = Number(GM_getValue("Config.readRoundMax", 2));
+            const hi = Number.isFinite(hiRaw) ? Math.max(1, Math.min(10, hiRaw)) : 2;
             return this._share(n, 0, hi);
         },
 
@@ -8988,10 +9012,10 @@ const __scBgKeepAlive = (function() {
            用槽数而不是时间戳：唤醒网格偶尔晚几十秒，按槽计不会越走越偏，
            浏览器重启后也仍然按槽接着休。 */
         rollRest() {
-            const rawLo = Number(GM_getValue("Config.restSlotsMin", 1));
-            const rawHi = Number(GM_getValue("Config.restSlotsMax", 3));
-            const lo = Math.max(0, Math.min(6, Number.isFinite(rawLo) ? rawLo : 1));
-            const hi = Math.max(0, Math.min(6, Number.isFinite(rawHi) ? rawHi : 3));
+            const rawLo = Number(GM_getValue("Config.restSlotsMin", 0));
+            const rawHi = Number(GM_getValue("Config.restSlotsMax", 1));
+            const lo = Math.max(0, Math.min(6, Number.isFinite(rawLo) ? rawLo : 0));
+            const hi = Math.max(0, Math.min(6, Number.isFinite(rawHi) ? rawHi : 1));
             const a = Math.round(Math.min(lo, hi)), b = Math.round(Math.max(lo, hi));
             return a + Math.floor(Math.random() * (b - a + 1));
         },
@@ -12098,8 +12122,8 @@ const __scBgKeepAlive = (function() {
         const phaseText = { claimed: "已触发，等待执行", waiting: "等待延时结束", running: "正在执行", done: "上一轮已完成", idle: "空闲" };
         const lastAct = st ? Math.max(Number(st.at) || 0, Number(st.aliveAt) || 0) : 0;
         let text = "🕒 定时调度状态\n\n";
-        const rsMin = Number(GM_getValue("Config.restSlotsMin", 1));
-        const rsMax = Number(GM_getValue("Config.restSlotsMax", 3));
+        const rsMin = Number(GM_getValue("Config.restSlotsMin", 0));
+        const rsMax = Number(GM_getValue("Config.restSlotsMax", 1));
         const sHourRaw = Number(GM_getValue("Config.skipTailHour", SKIP_TAIL_HOUR));
         const sHour = Number.isFinite(sHourRaw) ? sHourRaw : SKIP_TAIL_HOUR;
         const restNow = RoundPlan.restLeft();
@@ -12114,9 +12138,9 @@ const __scBgKeepAlive = (function() {
         text += `轮间休息：跑完掷 ${rsMin}~${rsMax} 个唤醒槽（${rsMin * CRON_WAKE_MS / 60000}~${rsMax * CRON_WAKE_MS / 60000} 分钟）再开下一轮，${sHour} 点后不再休息`
             + `${restNow > 0 ? `（当前还剩 ${restNow} 个槽，约 ${restNow * CRON_WAKE_MS / 60000} 分钟）` : ""}\n`;
         {
-            const srMax = Number(GM_getValue("Config.searchRoundMax", 7));
-            const rdMax = Number(GM_getValue("Config.readRoundMax", 4));
-            text += `分轮份额：搜索 每轮 2~${Number.isFinite(srMax) ? srMax : 7} 次、阅读 每轮 1~${Number.isFinite(rdMax) ? rdMax : 4} 篇（各自独立掷骰，掷到 0 = 本轮完全不碰）\n`
+            const srMax = Number(GM_getValue("Config.searchRoundMax", 4));
+            const rdMax = Number(GM_getValue("Config.readRoundMax", 2));
+            text += `分轮份额：搜索 每轮 2~${Number.isFinite(srMax) ? srMax : 4} 次、阅读 每轮 0~${Number.isFinite(rdMax) ? rdMax : 2} 篇（各自独立掷骰，掷到 0 = 本轮完全不碰）\n`
                 + `  （不再「一轮能塞多少塞多少」，30 次搜索被摊到 6~7 轮而不是 5 轮做完；${sHour} 点后一律做满）\n`;
         }
         {
