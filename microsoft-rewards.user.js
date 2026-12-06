@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.6
+// @version      1.3.7
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -11197,7 +11197,14 @@ const __scBgKeepAlive = (function() {
                         const restSlots = RoundPlan.rollRest();
                         RoundPlan.setRest(restSlots);
                         if (restSlots > 0) {
-                            Utils.log("💤", `本轮结束，空 ${restSlots} 个唤醒槽（约 ${restSlots * CRON_WAKE_MS / 60000} 分钟）再开下一轮`);
+                            /* 说清「几点真正开跑」。休息 N 槽 = 跳过接下来 N 次唤醒，
+                               而本轮往往是在某个槽中途结束的，所以从此刻到开跑是
+                               「本槽剩余 + N×30 分钟」，不等于 N×30。
+                               旧文案写「约 N×30 分钟」，16:04 结束时说 30 分钟、
+                               实际 17:00 才跑（56 分钟），读着像没按计划执行。 */
+                            const runAt = Sched.nextWakeAt(Date.now()) + restSlots * CRON_WAKE_MS;
+                            const mins = Math.max(1, Math.round((runAt - Date.now()) / 60000));
+                            Utils.log("💤", `本轮结束，休息 ${restSlots} 个唤醒槽：约 ${mins} 分钟后（${Sched.hm(runAt)}）开下一轮`);
                         }
                     }
                     this.finishRound("");
@@ -11712,6 +11719,20 @@ const __scBgKeepAlive = (function() {
             return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
         },
 
+        /* 只到分钟：日志里说「几点开跑」用这个，完整日期太占一行。
+           跨天时前缀「次日」，免得 00:30 那句被看成今天下午。 */
+        hm(ts) {
+            if (!ts) return "未知";
+            const d = new Date(ts);
+            const p = n => String(n).padStart(2, "0");
+            const t = `${p(d.getHours())}:${p(d.getMinutes())}`;
+            const today = new Date();
+            const same = d.getFullYear() === today.getFullYear()
+                && d.getMonth() === today.getMonth()
+                && d.getDate() === today.getDate();
+            return same ? t : `次日 ${t}`;
+        },
+
         lastRun() { return Number(GM_getValue("Config.cronLastRun", 0)) || 0; },
 
         plan(now = Date.now()) {
@@ -12135,10 +12156,13 @@ const __scBgKeepAlive = (function() {
                 this.state("idle");
                 /* rest 是「本次槽用完之后还剩几个」（v1.3.5 改文案）。
                    旧版一律写「还剩 N 个槽，约 N 分钟」，N=0 时就成了
-                   「还剩 0 个唤醒槽，约 0 分钟：不打开浏览器」——自相矛盾，看着像该开跑却没跑。 */
+                   「还剩 0 个唤醒槽，约 0 分钟：不打开浏览器」——自相矛盾，看着像该开跑却没跑。
+                   v1.3.7 起统一报「几点真正开跑」：本次跳过之后还要等 sd.rest 个槽，
+                   所以开跑 = 下一次唤醒 + sd.rest×30 分钟（sd.rest=0 时就等于下一次唤醒）。 */
+                const runAt = this.nextWakeAt(now) + sd.rest * CRON_WAKE_MS;
                 Utils.log("💤", sd.rest > 0
-                    ? `轮间休息中（本次跳过，后面还有 ${sd.rest} 个槽、约 ${sd.rest * CRON_WAKE_MS / 60000} 分钟）：不打开浏览器、不发任何请求`
-                    : `轮间休息中（本次是最后一个槽，下一次唤醒正常开跑）：不打开浏览器、不发任何请求`);
+                    ? `轮间休息中（本次跳过，之后还要再跳过 ${sd.rest} 次唤醒）：${Sched.hm(runAt)} 开跑，不打开浏览器、不发任何请求`
+                    : `轮间休息中（这是最后一个休息槽）：下一次唤醒 ${Sched.hm(runAt)} 正常开跑，不打开浏览器、不发任何请求`);
                 return { ran: false, reason: "rest" };
             }
 
