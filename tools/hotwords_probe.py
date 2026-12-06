@@ -54,7 +54,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.22"
+PROBE_VERSION = "1.0.23"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -76,7 +76,11 @@ def _env_int(name, default):
         return default
 
 
-DS_SEARCH = os.getenv("DS_SEARCH", "auto").strip().lower()      # auto=有官方 key 就用；0=关
+# 2026-12-06 实跑定论：这条路不进主链路，默认关闭（DS_SEARCH=auto 可临时再试）。
+# 实测 count=50 只回 9~12 条；3 天内剩 5 条，其中页面壳 / 聚合页 / 灾难新闻占 3 条；
+# 而且这些词是 append 在池子末尾的，zy.py 的 _ai_hotwords 只取 pool[:AI_FEED_N]（90 条），
+# 所以「补进去」等于「一条也用不上」。详见 tools/CHANGELOG.md v1.0.23。
+DS_SEARCH = os.getenv("DS_SEARCH", "0").strip().lower()      # auto=有官方 key 就用；0=关（默认）
 DS_SEARCH_URL = os.getenv("DS_SEARCH_URL", "https://api.deepseek.com/v1/tools/search").strip()
 DS_SEARCH_QUERY = os.getenv("DS_SEARCH_QUERY", "今天 热点事件 最新进展").strip()[:120]
 DS_SEARCH_DAYS = max(1, min(7, _env_int("DS_SEARCH_DAYS", 3)))
@@ -238,7 +242,7 @@ def env_report(zy, src, ratio_note=""):
          "环境变量" if (os.getenv("HOTWORD_DIRECT_MINLEN") or
                         os.getenv("HOTWORD_DIRECT_MAXLEN")) else "内置默认"),
         ("DS_SEARCH(预演补充源)", DS_SEARCH,
-         "环境变量" if os.getenv("DS_SEARCH") else "内置默认 auto（有官方 key 就用）"),
+         "环境变量" if os.getenv("DS_SEARCH") else "内置默认 0（已试过、默认关闭）"),
         ("DS_SEARCH 窗口", f"{DS_SEARCH_DAYS} 天 / 今天为主",
          "环境变量 DS_SEARCH_DAYS" if os.getenv("DS_SEARCH_DAYS") else "内置默认"),
     ]
