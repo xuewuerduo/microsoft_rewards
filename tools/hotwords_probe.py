@@ -53,7 +53,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.18"
+PROBE_VERSION = "1.0.19"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -209,6 +209,10 @@ def env_report(zy, src, ratio_note=""):
         ("direct_len", f"{zy.HOTWORD_DIRECT_MINLEN}~{zy.HOTWORD_DIRECT_MAXLEN}字",
          "环境变量" if (os.getenv("HOTWORD_DIRECT_MINLEN") or
                         os.getenv("HOTWORD_DIRECT_MAXLEN")) else "内置默认"),
+        ("DS_SEARCH", getattr(zy, "DS_SEARCH", "?"),
+         "环境变量" if os.getenv("DS_SEARCH") else "内置默认 auto（有官方 key 就用）"),
+        ("DS_SEARCH 窗口", f"{getattr(zy, 'DS_SEARCH_DAYS', '?')} 天",
+         "环境变量 DS_SEARCH_DAYS" if os.getenv("DS_SEARCH_DAYS") else "内置默认"),
     ]
     print(f" AI_CONFIG 来源：{src or '未配置'}"
           + ("（本次整体配置就是这个来源）" if src == "环境变量 AI_CONFIG" else ""))
@@ -334,6 +338,13 @@ def diagnose(zy):
 
     codes, alive = {}, []
     for i, src in enumerate(zy.HOTBOARD_SOURCES, 1):
+        # DeepSeek 搜索是特殊源（POST + Bearer + 按日期配额挑），没配官方 key 时
+        # 主流程会静默跳过；这里说清原因，免得看到「8 个源」却只有 7 个有结果。
+        if src.get("adapter") == "ds_search":
+            _ready, _why = zy._ds_search_ready()
+            if not _ready:
+                print(f"  {i}. {src['name']:<12} 跳过（{_why}）")
+                continue
         # 直接复用抓取函数：它会自己处理 GET/POST、body、Referer，
         # 也就能把掘金（POST 分类流）和别的源放在同一张表里测
         if src.get("single"):

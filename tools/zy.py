@@ -192,12 +192,13 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.19"
+__version__ = "1.2.20"
 
 import os
 import re
 import json
 import sys
+from datetime import datetime, timedelta, timezone
 import time
 import random
 import shutil
@@ -550,6 +551,22 @@ HOTBOARD_TIMEOUT = max(3, min(30, int(os.getenv("HOTBOARD_TIMEOUT", "8") or 8)))
 HOTBOARD_DEADLINE = max(10, min(180, int(os.getenv("HOTBOARD_DEADLINE", "45") or 45)))
 # 攒到这么多词就够 AI 生成了，后面的备用源不必再试
 HOTBOARD_ENOUGH = max(30, min(400, int(os.getenv("HOTBOARD_ENOUGH", "80") or 80)))
+# ── DeepSeek 官方搜索（可选，第 8 个热榜源）──
+# 用独立 Search API（POST /v1/tools/search），不占模型额度：按成功请求计费 5 元/1000 次
+# （≈0.005 元一次），失败或无结果不计费；count 只影响条数、不影响单价。
+# 它返回的是「新闻网页标题」而不是榜单条目，媒体腔比热榜重，所以只当补充源：
+# 排在所有榜单源之后，榜单够词时根本走不到它。
+# 时间窗按天给（after: 只到日期，没有小时）：DS_SEARCH_DAYS=3 表示回溯 3 天，
+# 再按每条结果自带的 date（RFC3339 UTC）分组成「今天/昨天/前天」，
+# 用 60/30/10 的配额挑 —— 尽量今天，不足才用前两天的补，避免凌晨时段只取当天拿到空。
+DS_SEARCH = os.getenv("DS_SEARCH", "auto").strip().lower()      # auto=有官方 key 就用；0=关；1=强制
+DS_SEARCH_URL = os.getenv("DS_SEARCH_URL", "https://api.deepseek.com/v1/tools/search").strip()
+DS_SEARCH_QUERY = os.getenv("DS_SEARCH_QUERY", "今日热搜 热门话题").strip()[:120]
+DS_SEARCH_DAYS = max(1, min(7, int(os.getenv("DS_SEARCH_DAYS", "3") or 3)))
+DS_SEARCH_COUNT = max(5, min(50, int(os.getenv("DS_SEARCH_COUNT", "40") or 40)))
+DS_SEARCH_KEEP = max(5, min(50, int(os.getenv("DS_SEARCH_KEEP", "30") or 30)))
+DS_SEARCH_TIMEOUT = max(5, min(40, int(os.getenv("DS_SEARCH_TIMEOUT", "15") or 15)))
+DS_SEARCH_QUOTA = (0.60, 0.30, 0.10)     # 今天 / 昨天 / 前天（不够时按日期顺序往下补）
 HOTBOARD_CLEAN_PATTERN = re.compile(r'[^\u4e00-\u9fa5a-zA-Z0-9]')
 HOTBOARD_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
@@ -598,6 +615,10 @@ HOTBOARD_SOURCES = [
      "tpl": "https://m.ithome.com/api/news/newslistpageget?Tag=%E7%83%AD%E6%A6%9C&ot=0"},
     {"name": "B站热门", "single": "bilibili", "referer": "https://www.bilibili.com/",
      "tpl": "https://api.bilibili.com/x/web-interface/popular?ps=30&pn=1"},
+    # DeepSeek 官方 Search API：补充源，排在所有榜单之后（榜单更接近「人在搜什么」）。
+    # adapter 走 _ds_search_words（POST + Bearer，按日期配额挑），不走 tpl 那套 GET/POST 表。
+    {"name": "DeepSeek 搜索", "single": "ds-search", "adapter": "ds_search",
+     "tpl": DS_SEARCH_URL, "tasks": [""]},
 ]
 # 自建/第三方接口（可选）：环境变量 HOTBOARD_APIS 用 ; 或换行分隔多个 URL 模板，
 # 模板里用 {p} 表示平台名（与 uapis 同一套命名），没有 {p} 就整条只请求一次。
@@ -839,6 +860,141 @@ def _p_label(p):
     return f"{p['name']}·{p['model']}" if p.get("name") else p["model"]
 
 
+def _ds_search_ep():
+    """找链上第一家有 DeepSeek 官方 key 的通道，拼出独立 Search API 地址。
+
+    返回 (endpoint, key)；没有官方 key 时返回 (DS_SEARCH_URL, "")。
+    为什么不写死 api.deepseek.com：面板 AI_CONFIG 里可能填的是镜像/代理域名，
+    key 只在那个域名下有效，写死会直接 401。"""
+    try:
+        provs = _ai_providers()
+    except Exception:
+        provs = []
+    for p in provs:
+        key = str(p.get("api_key") or "").strip()
+        base = str(p.get("base_url") or "").strip().rstrip("/")
+        if not key or "deepseek" not in base.lower():
+            continue
+        root = base
+        while True:                     # 兼容 base 写成 .../v1 或 .../v1/chat/completions
+            for suf in ("/chat/completions", "/v1"):
+                if root.endswith(suf):
+                    root = root[: -len(suf)]
+                    break
+            else:
+                break
+        return root.rstrip("/") + "/v1/tools/search", key
+    return DS_SEARCH_URL, ""
+
+
+def _ds_search_ready():
+    """这个源该不该跑。返回 (ready, 原因)。
+
+    auto（默认）：链上有 DeepSeek 官方 key 就跑 —— 没 key 的账号不该白等一次超时；
+    1/on/true：强制跑（key 仍然必须有）；0/off/false：关掉。"""
+    if DS_SEARCH in ("0", "off", "false", "no"):
+        return False, "DS_SEARCH=0 已关闭"
+    _ep, key = _ds_search_ep()
+    if not key:
+        return False, "链上没有 DeepSeek 官方 key"
+    return True, ""
+
+
+def _ds_date_offset(s):
+    """结果里的发布时间是 UTC 的 RFC3339，换算成「几天前」（0=今天）。
+
+    解析失败返回 None —— 这类条目没有时间证据，只在强相关时才收（见 _ds_search_words）。"""
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(s).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now().astimezone().date() - dt.astimezone().date()).days
+    except Exception:
+        return None
+
+
+def _ds_search_words():
+    """调 DeepSeek 独立 Search API，返回「今天为主、前 1~2 天补足」的标题列表。
+
+    两步筛时间，因为 after: 只到「天」：
+      ① 请求里带 after:<今天-DAYS>，让服务端粗筛（也顺手把半年前的旧文挡在计费之外）；
+      ② 拿到结果再用每条自带的 date 分组成「今天/昨天/前天」，按 DS_SEARCH_QUOTA 配额挑，
+         第一轮配额没用完就从剩下的按日期顺序补 —— 结果就是「尽量今天，不足才往回补」。
+    返回 (words, err)，err 为空串表示拿到了词。
+    """
+    ep, key = _ds_search_ep()
+    if not key:
+        return [], "未配 DeepSeek key"
+    since = (datetime.now() - timedelta(days=DS_SEARCH_DAYS)).strftime("%Y-%m-%d")
+    body = json.dumps({
+        "query": f"{DS_SEARCH_QUERY} after:{since}"[:128],
+        "count": DS_SEARCH_COUNT,
+        "ori_question": DS_SEARCH_QUERY[:128],
+    }, ensure_ascii=False).encode()
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+               "User-Agent": HOTBOARD_UA}
+    try:
+        req = urllib.request.Request(ep, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=DS_SEARCH_TIMEOUT) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+    except urllib.error.HTTPError as e:
+        return [], f"HTTP {e.code}"
+    except Exception as e:
+        return [], type(e).__name__
+
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list) or not results:
+        return [], "empty"
+
+    groups = {}                          # {几天前: [(分数, 权威度, 标题)]}
+    for it in results:
+        if not isinstance(it, dict):
+            continue
+        title = str(it.get("title") or "").strip()
+        if not title:
+            continue
+        off = _ds_date_offset(it.get("date"))
+        try:
+            score = float(it.get("rerank_score") or 0)
+        except Exception:
+            score = 0.0
+        try:
+            auth = float(it.get("authority") or 0)
+        except Exception:
+            auth = 0.0
+        if off is None:
+            # 没日期的：只有官方口径「≥1.5 为优质」里的高分才收，且排在所有日期组之后
+            if score < 2.0:
+                continue
+            off = 999            # 哨兵：无日期，排在所有日期组之后
+        if off < 0 or (off != 999 and off >= DS_SEARCH_DAYS):
+            continue                     # after: 的边界可能带回更早的，按天再筛一次
+        groups.setdefault(off, []).append((score, auth, title))
+
+    picked, seen = [], set()
+    for i, off in enumerate(sorted(groups)):
+        cap = int(round(DS_SEARCH_KEEP * (DS_SEARCH_QUOTA[i] if i < len(DS_SEARCH_QUOTA) else 0)))
+        for _s, _a, t in sorted(groups[off], key=lambda x: (-x[0], -x[1]))[:max(0, cap)]:
+            k = HOTBOARD_CLEAN_PATTERN.sub("", t)[:6]
+            if not k or k in seen:
+                continue
+            seen.add(k)
+            picked.append(t)
+    if len(picked) < DS_SEARCH_KEEP:      # 配额没用完：按日期顺序把各组剩下的补进来
+        for off in sorted(groups):
+            for _s, _a, t in sorted(groups[off], key=lambda x: (-x[0], -x[1])):
+                if len(picked) >= DS_SEARCH_KEEP:
+                    break
+                k = HOTBOARD_CLEAN_PATTERN.sub("", t)[:6]
+                if not k or k in seen:
+                    continue
+                seen.add(k)
+                picked.append(t)
+    return picked, "" if picked else "empty"
+
+
 AI_MODEL_LABEL = _p_label(AI_PROVIDERS[0])      # 首选通道的显示名，写日志用
 
 
@@ -1057,6 +1213,11 @@ def _grab_source(src, tasks, deadline):
         pname, param = task
         if stop.is_set() or time.time() > deadline:
             return pname, [], "skipped"
+        # 特殊适配器：源自己管请求格式（DeepSeek 搜索要 POST + Bearer + 按日期配额挑，
+        # 与 tpl 那套 GET/POST 表不是一个形状）。返回形状保持 (平台名, 词, 错误)。
+        if src.get("adapter") == "ds_search":
+            words, err = _ds_search_words()
+            return pname, words, err
         # 节流放在 worker 里：3 个线程各自隔 0.35~0.9s 才发一个请求，约 3 个/秒。
         # 热榜不需要毫秒级新鲜度，慢十来秒换「不撞 429」值得。
         time.sleep(random.uniform(0.35, 0.9))
@@ -1122,6 +1283,11 @@ def _fetch_hot_pool():
     clean_n = 0
 
     for idx, src in enumerate(HOTBOARD_SOURCES):
+        # DeepSeek 搜索是「补充源」，不在这个「攒够就 break」的循环里跑 ——
+        # 它排最后，榜单正常的日子循环早就 break 了，永远轮不到，等于没加。
+        # 这里先跳过，等循环结束后单独跑一次（见下面的 ⑥b）。
+        if src.get("adapter") == "ds_search":
+            continue
         if src.get("single"):
             # 单平台源（豆瓣/百度/IT之家/B站/掘金/自定义）：平台已被前面的源拿到就跳过
             if src["single"] in covered:
@@ -1165,6 +1331,26 @@ def _fetch_hot_pool():
         if len(tagged) >= HOTBOARD_ENOUGH and clean_n >= 3 and not missing_must:
             break
 
+    # ⑥b 补充源：DeepSeek 官方搜索（每天固定一次，不跟「攒够就 break」走）
+    # 为什么强制每次都跑：它排在源表最后，榜单正常时上面的循环早就 break 了，
+    # 只有「其它源全挂」才跑等于形同虚设。一次请求 0.005 元、失败不计费，值得。
+    ds_src = next((s for s in HOTBOARD_SOURCES if s.get("adapter") == "ds_search"), None)
+    if ds_src is not None:
+        ds_ready, ds_why = _ds_search_ready()
+        if not ds_ready:
+            logger.info(f"   ↳ DeepSeek 搜索跳过（{ds_why}）")
+        else:
+            got, errs, skipped = _grab_source(ds_src, [(ds_src["single"], "")],
+                                              time.time() + DS_SEARCH_TIMEOUT + 5)
+            words = [w for v in got.values() for w in v]
+            if words:
+                used.append(f"{ds_src['name']} 1 请求 {len(words)} 条")
+                tagged.extend((w, False) for w in words)
+            else:
+                failed.append(f"{ds_src['name']} 未取到（{_err_brief(errs, skipped)}）")
+                logger.info(f"   ↳ DeepSeek 搜索没拿到词（{_err_brief(errs, skipped)}），"
+                            "只用榜单源，签到不受影响")
+
     pool, clean, seen, pref = [], [], set(), set()
     for w, is_clean in tagged:
         if not _material_ok(w) or (is_clean and not _word_ok(w)):
@@ -1200,7 +1386,9 @@ def _fetch_hot_pool():
                            f"（{len(c_pool)} 条）：热点不新，但搜索有结果")
             logger.warning(f"   ↳ 想把源加到自己的接口：HOTBOARD_APIS='https://你的/api?type={{p}}'")
             return c_pool[:HOTWORDS_MAX_POOL], c_clean[:HOTWORDS_MAX_POOL]
-        logger.warning(f"   ↳ {len(HOTBOARD_SOURCES)} 个热榜源全部失败，且没有历史词池："
+        _n_src = sum(1 for s in HOTBOARD_SOURCES
+                     if s.get("adapter") != "ds_search" or _ds_search_ready()[0])
+        logger.warning(f"   ↳ {_n_src} 个热榜源全部失败，且没有历史词池："
                        "脚本会用自带词池，签到不受影响")
         logger.warning("   ↳ 排查：python tools/hotwords_probe.py --diag 看每个源的状态；"
                        "也可以加自己的接口 HOTBOARD_APIS='https://你的/api?type={p}'")
