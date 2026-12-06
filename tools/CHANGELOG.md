@@ -57,7 +57,8 @@ v1.3.4 没有这个字段，所以一直装得上；**只有 1.3.5 装不上**�
 
 ### 影响文件
 
-- `microsoft-rewards.user.js` 1.3.5 → 1.3.6（12507 行 / `b9816e63`）
+- `microsoft-rewards.user.js` 1.3.5 → 1.3.6（12507 行 / 本地 CRLF 副本 `b9816e63`；
+  远端 raw 为 LF，指纹 `15cc1731`，两者逐字节仅在换行符上不同）
 - `README.md` 版本表（`tools/version_sync.py --write` 自动生成）
 
 ### 怎么验证
