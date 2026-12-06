@@ -15,6 +15,71 @@
 
 ---
 
+## v1.3.6 · 2026-12-06（脚本本体：修 UserConfig 里的 YAML 语法错误，v1.3.5 装不上）
+
+> `microsoft-rewards.user.js` 1.3.5 → **1.3.6**（12507 行 / `b9816e63`）。
+
+### 现象
+
+12-06 15:19 重启后，`zy.py` 开跑前校准发现源站 v1.3.5、当前 v1.3.4，连续 3 次更新全部失败，
+最后放弃（`⚠️ 账号 long 脚本更新未完成：版本没变`）。两条更新路径都卡住：
+
+```
+[!] 直接覆盖安装未生效（installByCode 失败: RPC 错误 -1:
+    Plain value cannot start with directive indicator character % at line 22, column 15:
+        unit: %
+              ^
+），回退到静默更新路径…
+[!] 静默更新开关未能确认，若版本不变请检查脚本猫设置
+```
+
+### 根因
+
+`/* ==UserConfig==` 这段是 YAML，脚本猫装脚本前会先解析它。v1.3.5 新增的
+`Config.spanJitter` 把单位写成了裸 `%`：
+
+```yaml
+    spanJitter:
+        ...
+        unit: %        ← 第 22 行（文件第 83 行）
+```
+
+YAML 里 `%` 是保留的**指令指示符**（directive indicator），不能出现在裸标量开头，
+必须加引号。所以是**解析阶段**就失败，跟网络、静默更新开关都没关系——「静默更新」那条路
+同样要解析同一份 metadata，于是也一起失败，日志里那句「静默更新开关未能确认」是误导。
+
+v1.3.4 没有这个字段，所以一直装得上；**只有 1.3.5 装不上**。
+
+### 改动
+
+只有一行：`unit: %` → `unit: "%"`。全文件其余 10 处 `unit` 都是中文（秒/分钟/次/槽/篇/分/点），
+`title` / `description` 里也没有冒号加空格的裸值，不存在同类问题。
+
+### 影响文件
+
+- `microsoft-rewards.user.js` 1.3.5 → 1.3.6（12507 行 / `b9816e63`）
+- `README.md` 版本表（`tools/version_sync.py --write` 自动生成）
+
+### 怎么验证
+
+下次开跑前校准的日志里，这三行必须变成：
+
+- `⬆️  账号 long 脚本 v1.3.4 落后于源站 v1.3.6，开始更新…`
+- `· 直接覆盖安装源站代码（installByCode + uuid）…` 之后**不再有** `Plain value cannot start with directive indicator`
+- `✅ 账号 long 脚本已就绪 v1.3.6（沿用已装）`
+
+如果 `installByCode` 还失败但换成别的报错，说明 YAML 这关过了，剩下的是另一件事，把新报错原样贴出来。
+
+### 备注：日志里另外两条不是故障
+
+- `❌ 开启「静默更新」失败` / `静默更新开关未能确认`：ScriptCat v1.5.2 的
+  `developerPrivate.updateExtensionConfiguration` 不认 `userScriptsAccess` 字段（日志前半段已明确
+  「旧版忽略」）。这只是拿不到扩展自带自动更新，`zy.py` 的 `installByCode` 才是主路径。
+- `[!] [扩展页面] 授权失败: TypeError: Cannot read properties of undefined (reading 'local')`：
+  读扩展页面的 `storage.local` 失败，紧接着 `新授权 0 / 已有 7 / 生效 7 个` 说明沿用旧授权即可，不影响运行。
+
+---
+
 ## v1.3.5 · 2026-12-06（脚本本体：份额上限只按份额收手；已搜词跨轮记忆；节拍真随机）
 
 > `microsoft-rewards.user.js` 1.3.4 → **1.3.5**（12507 行 / `7b168c83`）。
