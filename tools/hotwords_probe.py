@@ -54,7 +54,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.21"
+PROBE_VERSION = "1.0.22"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -622,14 +622,32 @@ def _print_ds_words(words):
         print(f"     ↳ …还有 {len(words) - 12} 条没打")
 
 
-def merge_ds_words(zy, pool):
-    """把补充源的词并进榜单池，并打一行能直接对照的日志。返回新的 pool。
+def merge_ds_words(zy, pool, prev=None, cache_minutes=30, force=False):
+    """把补充源的词并进榜单池，并打一行能直接对照的日志。
+
+    返回 (新的 pool, 本次的缓存记录 dict 或 None)。记录只为「下次能不能复用」服务：
+    检索式 / count / 窗口 / keep 四个参数都没变时，`cache_minutes` 内直接复用上次结果，
+    **不重复花那 0.005 元**；改任何一个参数就重新请求——所以改完检索式重跑，一定会真打一次。
 
     只在预演里做 —— zy.py 一个字没动，所以面板/容器的真实取词完全不受影响。"""
+    if prev and not force and prev.get("words"):
+        try:
+            age = (time.time() * 1000 - float(prev.get("at", 0))) / 60000
+        except Exception:
+            age = 1e9
+        same = (prev.get("q") == DS_SEARCH_QUERY and int(prev.get("count") or 0) == DS_SEARCH_COUNT
+                and int(prev.get("days") or 0) == DS_SEARCH_DAYS
+                and int(prev.get("keep") or 0) == DS_SEARCH_KEEP)
+        if 0 <= age <= cache_minutes and same:
+            print(f"🔎 DeepSeek 搜索：复用 {age:.0f} 分钟前的结果"
+                  f"（{len(prev['words'])} 条，检索式没变、不重复计费）")
+            _print_ds_words(prev["words"])
+            return pool + list(prev["words"]), prev
+
     ready, why = ds_search_ready(zy)
     if not ready:
         print(f"🔎 DeepSeek 搜索：跳过（{why}）")
-        return pool
+        return pool, None
     t0 = time.time()
     words, err, by_day, meta = ds_search_words(zy)
     dt = time.time() - t0
@@ -639,7 +657,7 @@ def merge_ds_words(zy, pool):
         if meta.get("raw"):
             extra = (f"（接口回 {meta['raw']} 条，挡旧 {meta['old']} / 无日期 {meta['nodate']}）")
         print(f"🔎 DeepSeek 搜索：没取到{extra}（{err}，{dt:.1f}s，无结果不计费）")
-        return pool
+        return pool, None
     seen = {_CLEAN_PAT.sub("", w)[:6] for w in pool}
     fresh = []
     for w in words:
@@ -654,31 +672,45 @@ def merge_ds_words(zy, pool):
     print(f"     挡旧文 {meta['old']} 条 · 无日期 {meta['nodate']} 条"
           f" · 配额上限 {DS_SEARCH_KEEP}")
     _print_ds_words(words)
-    return pool + fresh
+    rec = {"at": int(time.time() * 1000), "q": DS_SEARCH_QUERY, "count": DS_SEARCH_COUNT,
+           "days": DS_SEARCH_DAYS, "keep": DS_SEARCH_KEEP,
+           "words": words, "by": by_day, "meta": meta}
+    return pool + fresh, rec
 
 
 def load_pool(minutes, refresh, zy):
-    """抓词池，带分钟级缓存：调比例/账号时不用重复打接口（热榜接口会 429 限流）。"""
+    """抓词池，带分钟级缓存：调比例/账号时不用重复打接口（热榜接口会 429 限流）。
+
+    榜单池和 DeepSeek 结果**分开记账**：
+      - 榜单：缓存里只存原始榜单词（不掺 DS 词，免得下次去重把它当成「已有的」）；
+      - DS：单独存一条记录，参数没变才复用，改了检索式重跑就会真请求（见 merge_ds_words）。"""
+    d, age = {}, None
     if minutes > 0 and not refresh and CACHE.exists():
         try:
             d = json.loads(CACHE.read_text(encoding="utf-8"))
             age = (time.time() * 1000 - float(d.get("at", 0))) / 60000
-            if 0 <= age <= minutes and d.get("pool"):
-                print(f"（复用 {age:.0f} 分钟前抓的词池；加 --refresh 可强制重抓）")
-                return list(d["pool"]), list(d.get("clean") or [])
+            if not (0 <= age <= minutes and d.get("pool")):
+                d = {}
         except Exception:
-            pass
-    pool, clean = zy._fetch_hot_pool()
+            d = {}
+
+    if d:
+        print(f"（复用 {age:.0f} 分钟前抓的词池；加 --refresh 可强制重抓）")
+        base, clean = list(d["pool"]), list(d.get("clean") or [])
+        at = int(d.get("at") or 0)
+    else:
+        base, clean = zy._fetch_hot_pool()
+        at = int(time.time() * 1000)
+
     # 补充源：DeepSeek 官方搜索（只加在预演的池子里，zy.py 没动）。
     # 放在榜单之后，条目也不参与「直采」（clean_pool 只收实体词平台）。
-    pool = merge_ds_words(zy, pool)
-    if pool:
-        try:
-            CACHE.write_text(json.dumps({"at": int(time.time() * 1000),
-                                         "pool": pool, "clean": clean}, ensure_ascii=False),
-                             encoding="utf-8")
-        except Exception:
-            pass
+    pool, ds_rec = merge_ds_words(zy, base, prev=(d.get("ds") if d else None),
+                                  cache_minutes=minutes, force=refresh)
+    try:
+        CACHE.write_text(json.dumps({"at": at, "pool": base, "clean": clean, "ds": ds_rec},
+                                    ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
     return pool, clean
 
 
