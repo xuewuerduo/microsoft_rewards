@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.7
+// @version      1.3.8
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -202,7 +202,7 @@ Tasks:
     edge:
         title: Edge 浏览连签
         type: checkbox
-        default: true
+        default: false
     desktopWeekly:
         title: 桌面应用每周专属任务
         type: checkbox
@@ -346,6 +346,21 @@ const __scBgKeepAlive = (function() {
         try {
             if (GM_getValue(KEY, false)) return;
             try { GM_setValue("Tasks.desktopWeekly", true); } catch (_) {}
+            try { GM_setValue(KEY, true); } catch (_) {}
+        } catch (_) {}
+    })();
+
+    /* 一次性策略落地（v1.3.8）：关掉「Edge 浏览连签」。
+       这个账号的 edge_browsing_streak 长期 0/30：上报被服务端接受（code=0）但
+       minutesProgress 从不推进，每轮白等 30 分钟窗口，还在汇总里留一个永远 ⏳
+       的项——顺便把 zy.py「连续 3 轮读数不变」的停滞判定喂满，导致提前关浏览器。
+       老 profile 的 GM 存储里 Tasks.edge 已经是 true，光改 default 不生效，故显式写 false。
+       只跑一次：以后在面板手动勾回来不会被反复覆盖。 */
+    (() => {
+        const KEY = "Config.policyApplied.v138";
+        try {
+            if (GM_getValue(KEY, false)) return;
+            try { GM_setValue("Tasks.edge", false); } catch (_) {}
             try { GM_setValue(KEY, true); } catch (_) {}
         } catch (_) {}
     })();
