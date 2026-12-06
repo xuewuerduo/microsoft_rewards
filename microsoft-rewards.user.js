@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.4
+// @version      1.3.5
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -69,17 +69,31 @@ Config:
         type: checkbox
         default: true
     span:
-        title: 搜索间隔(最低 180，可设更大；实际在基准 ±15 秒内浮动)
+        title: 搜索间隔(基准，最低 180；实际间隔在基准上下按下一项的百分比浮动)
         type: number
         default: 180
         min: 180
         unit: 秒
+    spanJitter:
+        title: 搜索间隔浮动幅度(基准的百分比；45 = 180 秒时在 99~261 秒随机，0 = 固定不浮动)
+        type: number
+        default: 45
+        min: 0
+        max: 80
+        unit: %
     readSpan:
         title: 阅读/卡片间隔(最低 60，默认 90；只影响阅读、活动卡片，与搜索间隔独立)
         type: number
         default: 90
         min: 60
         unit: 秒
+    resumeGap:
+        title: 中断判定阈值(分钟：两次开跑间隔超过它才认为脚本被停用/电脑睡眠过，默认 90；有轮间休息槽时必须大于 60)
+        type: number
+        default: 90
+        min: 45
+        max: 240
+        unit: 分钟
     winTime:
         title: 运行时段(格式 开始-结束，如 09:00-23:00；前后时间相同则全天不限)
         type: text
@@ -726,6 +740,16 @@ const __scBgKeepAlive = (function() {
         TARGET_MINUTES: 30,
         MAX_EXTRA_ROUNDS: 3,
     };
+
+    /* Edge 身份标记（2026-12-06，对照本机真实 Edge 抓包）：
+       本机 Edge 每次地址栏 / 新标签页搜索，Bing 请求上都自动带
+       pc=CNNDDB（Bing 的 partner code，CNNDDB = Edge 桌面端）
+       与 adppc=EDGEESS（Edge 搜索推广位）。
+       这不是 Rewards 专用链接才有的参数，是 Edge 客户端默认注入的，
+       所以照抄是安全的。Rewards 的「Edge 搜索加分」很可能就看这个 ——
+       纯请求里不带，服务端只能把这次搜索算进 PC 那一档。
+       只给 PC 用：移动端是 EdgA，partner code 未必相同，别乱套。 */
+    const EDGE_SEARCH_QS = "&pc=CNNDDB&adppc=EDGEESS";
 
     /* 月度计划：父任务 ENWW_pcparent_*_punchcard，子项间隔解锁，全完成 +50。
        进度只认回读的「M/N 个任务」——交卷被受理不代表记账。 */
@@ -6808,7 +6832,7 @@ const __scBgKeepAlive = (function() {
             const deviceType = isMobile ? "m" : "d";
             try { await this.getCookieHeader(); } catch (_) {}
             return Utils.xhr({
-                url: `https://${RewardsAuto.state.host}/search?q=${encodeURIComponent(query)}&form=QBLH${mkt}`,
+                url: `https://${RewardsAuto.state.host}/search?q=${encodeURIComponent(query)}&form=QBLH${isMobile ? "" : EDGE_SEARCH_QS}${mkt}`,
                 headers: {
                     "user-agent": isMobile ? RewardsAuto.ua.mobile : RewardsAuto.ua.pc,
                     /* 不能只发 _Rwho：请求头 cookie 是整体覆盖，会把登录态顶掉 */
@@ -6824,7 +6848,7 @@ const __scBgKeepAlive = (function() {
             try {
                 const ig = this.extractIG(html) || Utils.getRandomUUID();
                 const mkt = Utils.flag("Config.lock", true) ? "&mkt=zh-CN" : "";
-                const params = `q=${encodeURIComponent(query)}&form=QBLH${mkt}`;
+                const params = `q=${encodeURIComponent(query)}&form=QBLH${isMobile ? "" : EDGE_SEARCH_QS}${mkt}`;
                 const deviceType = isMobile ? "m" : "d";
                 try { await this.getCookieHeader(); } catch (_) {}
                 const headers = {
@@ -7200,7 +7224,7 @@ const __scBgKeepAlive = (function() {
         /* ── 话题链联动（模式 A）──
            词池里 `chains` 每组 2–3 条、组内顺序有意义（主题 → 追问），就像人搜完一个念头
            顺手续问两句。规则：
-           ① 每轮最多开 2 条链，链内必定连着搜（间隔仍走原来的 180±15 秒节拍）；
+           ① 每轮最多开 2 条链，链内必定连着搜（间隔走 Config.span × spanJitter 的随机节拍）；
            ② 链与链之间、以及链外的词全部随机，不按文件顺序跑；
            ③ 开链前掷一次骰子，没中就先随机搜个独立词——人不会一上来就顺着钻；
            ④ 已开过的链记在 GM 里（按日期+账号），跨轮不重复，一天下来每条链只走一次；
@@ -7280,13 +7304,20 @@ const __scBgKeepAlive = (function() {
             if (!open.length) return "";
 
             const idx = open[Utils.randomRange(0, open.length - 1)];
+            /* 链里「今天已经搜过」的词先剔掉（v1.3.5）。
+               旧版只跳过队列里的词、不检查链首，于是会出现
+               「🧵 话题链 2/2：putfield getfield → …」但实际搜的是另一个词
+               —— 链首 12:24 搜过，外层去重把它换成了随机词，日志却照旧打整条链，
+               看日志的人会以为链和词对不上。剔完再用，打印的链就是真正会搜的词。 */
+            const seenQ = RewardsAuto.usedQueries;
+            const chain = seenQ ? chains[idx].slice().filter(w => !seenQ.has(w)) : chains[idx].slice();
+            if (!chain.length) return "";      // 整条链全搜过：不占链额度，也不标成已用
             st.used.push(idx);
             if (!Array.isArray(st.today)) st.today = [];
             st.today.push(this.chainKey(chains[idx][0]));
             this.saveChainState(st);
             round.chains++;
 
-            const chain = chains[idx].slice();
             RewardsAuto.wordQueue = chain.slice(1);
             Utils.log("🧵", `话题链 ${round.chains}/${this.CHAIN_MAX_PER_ROUND}：${chain.join(" → ")}`);
             return chain[0];
@@ -8971,12 +9002,25 @@ const __scBgKeepAlive = (function() {
             GM_setValue("Config.oneshotDone", box);
         },
 
+        /* 这一项被任务开关关掉了（v1.3.5）：关掉的项当天不再算「没做完」。
+           旧版只要没标记 done 就一直进补漏轮，于是 12-06 从第 5 轮起每一轮都打
+           「本轮做 国际版每日活动」，紧接着又打「已关闭」，空转一整天。 */
+        oneshotOff(key) {
+            if (key !== "国际版每日活动") return false;
+            try {
+                return !Utils.taskOn("Tasks.intlDaily");
+            } catch (_) {
+                return false;
+            }
+        },
+
         /* 这一项今天该做了吗。只在抽中的那一轮做一次，做成后 markOneshotDone 挡住后面几轮。
            兜底一律放开：越过槽位、第 5 轮起（补漏轮）、18 点后、等太久 —— 保证任何日子都不漏。
            签到固定第 1 轮（当天签过由 signDate 挡住，不会重复查）。 */
         oneshotDue(key, now = Date.now()) {
             if (key === "签到") return true;
             if (!this.ONESHOT_KEYS.includes(key)) return true;
+            if (this.oneshotOff(key)) return false;
             if (this.oneshotDone(key)) return false;
             /* 搜索已经做完 → 当天剩余的全是交卷型，不再等槽位（标记由轮次收尾写入） */
             if (Number(GM_getValue("Config.oneshotForceDay", 0)) === Utils.getTodayNum()) return true;
@@ -9094,12 +9138,18 @@ const __scBgKeepAlive = (function() {
     };
 
     const SEARCH_PACER = {
-        /* 节拍：以 Config.span（默认 180 秒）为基准 ±15 秒浮动，按「本次已用掉多少」补齐，
-           使间隔落在 span±15 秒（配 180 → 165~195 秒）。
-           SPAN_MIN_MS=180 秒（3 分钟）是基准下限，FLOOR_MS=5 秒只防负数。
+        /* 节拍：以 Config.span（默认 180 秒）为基准，实际间隔按 Config.spanJitter
+           （默认 ±45%）随机，按「本次已用掉多少」补齐 —— 配 180 + 45% 是 99~261 秒，
+           不再像原来那样固定落在 165~195 秒（±15 秒几乎等于没有随机）。
+           另外每轮开局掷一次「本轮快慢」（0.85~1.20 倍），轮与轮之间也有差别：
+           否则每拍独立均匀掷，长期均值仍是 3 分钟一个，照样能被算出节拍。
+           SPAN_MIN_MS=180 秒是基准下限；SEARCH_CYCLE_MIN_MS=90 秒是单拍下限（防过快）。
+           JITTER_MS 只留给侧任务（阅读/活动卡片），那套仍是绝对 ±15 秒。
            限流保护靠两条刹车：NO_CREDIT_LIMIT（连续 10 分钟零记账收手）、MAX_ATTEMPTS。 */
         SPAN_MIN_MS: 180 * 1000,
         JITTER_MS: 15 * 1000,
+        SEARCH_CYCLE_MIN_MS: 90 * 1000,
+        _roundBias: 1,
         /* 浮动后的绝对下限：只用来挡住负数/0，不是「最慢不能低于 1 分钟」 */
         FLOOR_MS: 5 * 1000,
         OBSERVE_MIN: 5 * 1000,
@@ -9125,6 +9175,43 @@ const __scBgKeepAlive = (function() {
 
         startGap() { return this.minMs(); },
 
+        /* 搜索间隔浮动幅度（百分比 0~80）。0 = 不浮动，固定等于基准。 */
+        jitterPct() {
+            const v = Number(GM_getValue("Config.spanJitter", 45));
+            const n = Number.isFinite(v) ? v : 45;
+            return Math.max(0, Math.min(80, n)) / 100;
+        },
+
+        /* 每轮开局掷一次「本轮快慢」：0.85~1.20 倍基准。
+           只影响本轮所有搜索间隔，轮结束自然失效（下一轮重新掷）。 */
+        rollRoundBias() {
+            const b = 0.85 + Math.random() * 0.35;
+            this._roundBias = Math.round(b * 1000) / 1000;
+            return this._roundBias;
+        },
+
+        /* 搜索目标周期：基准 × 本轮快慢 × (1 ± 浮动幅度)，每拍独立掷，再夹到单拍下限。
+           例：基准 180、浮动 45%、本轮快慢 1.0 → 99~261 秒。 */
+        searchCycle() {
+            const base = this.spanMs() * (this._roundBias || 1);
+            const pct = this.jitterPct();
+            const delta = (Math.random() * 2 - 1) * base * pct;
+            const out = Math.round((base + delta) / 1000) * 1000;
+            return Math.max(this.SEARCH_CYCLE_MIN_MS, out);
+        },
+
+        /* 本轮间隔范围（只给日志/菜单展示用，不参与计算）。 */
+        searchCycleRange() {
+            const base = this.spanMs() * (this._roundBias || 1);
+            const pct = this.jitterPct();
+            return {
+                base: Math.round(base / 1000),
+                lo: Math.max(Math.round(this.SEARCH_CYCLE_MIN_MS / 1000),
+                             Math.round(base * (1 - pct) / 1000)),
+                hi: Math.round(base * (1 + pct) / 1000)
+            };
+        },
+
         /* ── 侧任务节拍（阅读 / 活动卡片 / 每日活动 / 二次扫描 / 国际版卡片）──
            与搜索分开：搜索走 Config.span（下限 180 秒 = 3 分钟），
            侧任务走 Config.readSpan（下限 60、默认 90 秒）。
@@ -9137,7 +9224,10 @@ const __scBgKeepAlive = (function() {
         readGap() { return this.readSpanMs(); },
 
         /* 兼容旧调用点：现在没有退让，上限就等于基准值。 */
-        maxMs() { return this.spanMs(); },
+        /* 峰值判据的上限：新节拍下最大可能周期 = 基准 × 本轮快慢上限 1.20 × (1+浮动幅度)，
+           再留 10% 余量给网络慢的拍。原来固定取基准，180 秒基准下正常的 261 秒峰值
+           会被当成「陈旧异常值」清 0，诊断里就永远看不到真实峰值了。 */
+        maxMs() { return Math.round(this.spanMs() * 1.2 * (1 + this.jitterPct()) * 1.1); },
 
         /* 对称浮动：base ± JITTER_MS，两侧等概率，不再向上单向。
            地板只取 FLOOR_MS（5 秒，防负数），不设上限；配 60 时实际 45~75 秒，
@@ -9863,7 +9953,8 @@ const __scBgKeepAlive = (function() {
             const hardDeadline = softDeadline;
             const deadlineMin = Math.max(0, Math.round((softDeadline - startedAt) / 60000));
             let gap = SEARCH_PACER.startGap();
-            /* 固定节拍：gap 全程不变，这里只记录实际观测到的最大间隔，用于日志自证。 */
+            /* 目标周期不再固定：每拍由 searchCycle() 独立掷（基准 × 本轮快慢 × 随机幅度），
+               gap 只留作本轮基准的初值，peakGap 记录实际观测到的最大间隔用于日志自证。 */
             let peakGap = gap;
             let lastStart = 0;
             const needed = Math.max(1, Math.ceil((max - progress) / 3));
@@ -9875,7 +9966,15 @@ const __scBgKeepAlive = (function() {
                 Utils.log("🎲", `本轮搜索份额掷到 0（还有 ${needed} 次没做，留给后面的轮）；本轮跳过搜索`);
                 return;
             }
-            const attemptCap = Math.min(SEARCH_PACER.MAX_ATTEMPTS, Math.max(4, share * 2));
+            /* 本轮硬上限 = 份额本身（v1.3.5）。
+               旧版写的是 Math.max(4, share * 2)：份额 1 会跑 4 次、份额 4 会跑 7~8 次，
+               「份额」只出现在日志里，实际是它的两倍 —— 12-06 实跑就是这样把 60 次
+               配额在 14:42 清空的，之后到 23 点全程空转。
+               失败重试不再靠翻倍预留（当天成功率 100%，那份额度全浪费了）。 */
+            const attemptCap = Math.max(1, Math.min(SEARCH_PACER.MAX_ATTEMPTS, share));
+            /* 本轮快慢 + 间隔范围：搜索真要做才掷，跳过搜索的轮不占随机数。 */
+            SEARCH_PACER.rollRoundBias();
+            const gapRange = SEARCH_PACER.searchCycleRange();
             let attempts = 0, credits = 0, sinceCredit = 0, verifyFails = 0, streakNoCredit = 0;
             let lastCreditAt = startedAt;
             /* 总积分基线：只在「PC 计数器读不到」时用作第二判据（见下面的兜底分支）。
@@ -9885,14 +9984,58 @@ const __scBgKeepAlive = (function() {
                 const b = await API.getBalance();
                 if (b > 0) lastBalance = b;
             } catch (_) {}
+            /* 今天已经搜过的词（v1.3.5：跨轮记住，不再只记本轮）。
+               旧版是 new Set()，每轮开局清空 —— 12-06 实跑里 12:24 搜过
+               「putfield getfield」，14:32 又搜同一个词，服务端不重复记账（🟡 未记账）。
+               落盘按天，跨轮、跨浏览器重启都在，跨天自动失效。 */
             const usedQueries = new Set();
+            try {
+                const rawUsed = GM_getValue("Config.searchUsedWords", null);
+                if (rawUsed && typeof rawUsed === "object"
+                    && Number(rawUsed.date) === Utils.getTodayNum()
+                    && Array.isArray(rawUsed.list)) {
+                    rawUsed.list.forEach(w => usedQueries.add(String(w)));
+                }
+            } catch (_) {}
+            const rememberUsed = (w) => {
+                usedQueries.add(w);
+                try {
+                    const today = Utils.getTodayNum();
+                    const raw = GM_getValue("Config.searchUsedWords", null);
+                    const box = (raw && typeof raw === "object" && Number(raw.date) === today)
+                        ? raw : { date: today, list: [] };
+                    if (!Array.isArray(box.list)) box.list = [];
+                    if (!box.list.includes(w)) box.list.push(w);
+                    if (box.list.length > 600) box.list = box.list.slice(-600);
+                    GM_setValue("Config.searchUsedWords", box);
+                } catch (_) {}
+            };
             RewardsAuto.usedQueries = usedQueries;   // 给话题链用：链里已搜过的词直接跳过，不打断链
             /* 打上轮次戳：真实浏览掩护只在「本轮真的搜过词」时才开页，
                否则会拿上一轮遗留的词去打开一个跟本轮无关的页面。 */
             RewardsAuto.queriesRound = RoundPlan.roundNo();
-            const pickPoolWord = () => RewardsAuto.searchPool[Utils.randomRange(0, RewardsAuto.searchPool.length - 1)];
+            /* 取词：只从「今天还没搜过」的词里随机挑（v1.3.5）。
+               旧版是无条件随机抽池子，抽到已搜过的词只能靠 5 次重试硬躲，
+               躲不过就重复搜、白费一次配额。 */
+            const poolAll = Array.isArray(RewardsAuto.searchPool) ? RewardsAuto.searchPool : [];
+            let poolDryWarned = false;
+            const pickPoolWord = () => {
+                if (!poolAll.length) return "";
+                const fresh = poolAll.filter(w => !usedQueries.has(w));
+                if (fresh.length) return fresh[Utils.randomRange(0, fresh.length - 1)];
+                /* 池子全搜过了：原词再搜也不记账，改用「原词 + 追问后缀」凑出新查询，
+                   并只喊一次，提醒去把每账号词量调大（60 条 ≈ 一天 60 次，没有余量）。 */
+                if (!poolDryWarned) {
+                    poolDryWarned = true;
+                    Utils.log("🟡", `今日词池 ${poolAll.length} 条已全部搜过，后面改用衍生词`
+                        + `（建议把 AI_CONFIG.words_per_account 调到 ${Math.max(100, poolAll.length * 2)} 以上）`);
+                }
+                const base = poolAll[Utils.randomRange(0, poolAll.length - 1)];
+                const tails = ["是什么", "怎么样", "最新消息", "怎么用", "值得吗", "怎么回事", "详细一点"];
+                return `${base} ${tails[Utils.randomRange(0, tails.length - 1)]}`;
+            };
 
-            Utils.log("🔍", `单轮搜索 ${deadlineMin} 分钟，${share >= needed ? "本轮做满（收尾时段/剩余不多，不再分份额）" : `本轮份额 ${share} 次（还差约 ${needed} 次，余下留给后面的轮）`}，间隔 ${Math.round(gap / 1000)}±${SEARCH_PACER.JITTER_MS / 1000} 秒，还差 ${Math.max(0, max - progress)} 分`);
+            Utils.log("🔍", `单轮搜索 ${deadlineMin} 分钟，${share >= needed ? "本轮做满（收尾时段/剩余不多，不再分份额）" : `本轮份额 ${share} 次（还差约 ${needed} 次，余下留给后面的轮）`}，间隔 ${gapRange.lo}~${gapRange.hi} 秒随机（本轮基准 ${gapRange.base} 秒 ±${Math.round(SEARCH_PACER.jitterPct() * 100)}%），还差 ${Math.max(0, max - progress)} 分`);
 
             while (attempts < attemptCap && Date.now() < hardDeadline) {
                 /* 每轮搜索前确认这一轮还活着（超时就抛错退出，锁被接管也退出） */
@@ -9911,8 +10054,8 @@ const __scBgKeepAlive = (function() {
                 }
                 if (!query) query = pickPoolWord();
                 for (let i = 0; i < 5 && query && usedQueries.has(query); i++) query = pickPoolWord();
-                if (query) usedQueries.add(query);
-                Utils.log("🔍", `[PC] 第 ${attempts} 次搜索（记账 ${progress}/${max}，节拍 ${Math.round(gap / 1000)}s）：${query}`);
+                if (query) rememberUsed(query);
+                Utils.log("🔍", `[PC] 第 ${attempts} 次搜索（记账 ${progress}/${max}，本轮基准 ${gapRange.base}s）：${query}`);
 
                 try {
                     const html = await API.getSearchPage(query, false);
@@ -9992,7 +10135,7 @@ const __scBgKeepAlive = (function() {
                 /* 节拍：从「本次搜索开始」起算，到下一次搜索开始前一共隔 cycle（60~75 秒随机）。
                    观察/复核已经花掉 spent，wait = cycle - spent，所以日志里的「等待」
                    比 cycle 小是正常的 —— 用户看到的是剩余等待，不是间隔本身。 */
-                const cycle = SEARCH_PACER.jitter(gap);
+                const cycle = SEARCH_PACER.searchCycle();
                 const now = Date.now();
                 if (lastStart > 0) peakGap = Math.max(peakGap, now - lastStart);
                 lastStart = now;
@@ -10000,7 +10143,7 @@ const __scBgKeepAlive = (function() {
                 const wait = Math.max(3000, cycle - spent);
                 /* 搜完 + 观察 + 复核已经花掉 spent，补到 cycle 就是下一次搜索的间隔。
                    网络慢到 spent 本身超过 cycle 时，下限 3 秒兜底，此时间隔 = spent + 3，
-                   日志里如实报出来，不假装还在 ±15 秒内。 */
+                   日志里如实报出来，不假装还在随机区间内。 */
                 const actual = Math.round((spent + wait) / 1000);
                 Utils.log("⏳", `等待 ${(wait / 1000).toFixed(0)} 秒（本轮周期 ${Math.round(cycle / 1000)} 秒，已用 ${(spent / 1000).toFixed(0)} 秒）`);
                 await Utils.delay(wait);
@@ -10051,7 +10194,7 @@ const __scBgKeepAlive = (function() {
             const q = pool[Utils.randomRange(0, pool.length - 1)];
             const host = RewardsAuto.state.host || "cn.bing.com";
             const mkt = Utils.flag("Config.lock", true) ? "&mkt=zh-CN" : "";
-            const url = `https://${host}/search?q=${encodeURIComponent(q)}&form=QBLH${mkt}`;
+            const url = `https://${host}/search?q=${encodeURIComponent(q)}&form=QBLH${EDGE_SEARCH_QS}${mkt}`;
             let page = null;
             try {
                 page = await CDP.browse(url);
@@ -10466,6 +10609,11 @@ const __scBgKeepAlive = (function() {
                 Sched.resetRoundState("");
             }
             Utils.log("▶️", `本轮进入执行流程（${Utils.isBackground() ? "后台" : "页面"}上下文）`);
+            /* 真正开跑时补写一次心跳。唤醒判定里那次写入可能是「排程型唤醒」
+               （只排了「N 秒后开跑」的延时、上下文随即销毁），异步写没落盘，
+               下次唤醒就会把 gap 算到更早的时刻去 —— 今天 12:30 那次被判
+               「离开超过 45 分钟」正是这个原因。这里补上，gap 才等于真实间隔。 */
+            try { GM_setValue("Config.heartbeatAt", Date.now()); } catch (_) {}
             this.abortRound = false;
             /* 「今日已完成 + 持续检测关闭」：只拦定时唤醒，不拦手动。
                手动「🚀 立即运行」是用户的明确意图 —— force=true 表示「我知道今天做完了，
@@ -10593,13 +10741,15 @@ const __scBgKeepAlive = (function() {
                 const oneshotSlots = RoundPlan.oneshotSlots();
                 const curRoundNo = RoundPlan.roundNo();
                 const signDoneToday = Number(this.signDate) === Utils.getTodayNum();
-                const oneshotNames = ["签到"].concat(RoundPlan.ONESHOT_KEYS);
+                /* 关掉的项不进名单（v1.3.5）：既不排槽位、也不算未完成，免得每轮补漏空转 */
+                const oneshotKeys = RoundPlan.ONESHOT_KEYS.filter(k => !RoundPlan.oneshotOff(k));
+                const oneshotNames = ["签到"].concat(oneshotKeys);
                 const dueThisRound = {};
                 oneshotNames.forEach(n => { dueThisRound[n] = RoundPlan.oneshotDue(n); });
                 if (signDoneToday) dueThisRound["签到"] = false;
                 const oneshotTodo = oneshotNames.filter(n => dueThisRound[n]);
-                const oneshotFinished = RoundPlan.ONESHOT_KEYS.filter(n => RoundPlan.oneshotDone(n));
-                const oneshotLater = RoundPlan.ONESHOT_KEYS.filter(n => !dueThisRound[n] && !RoundPlan.oneshotDone(n));
+                const oneshotFinished = oneshotKeys.filter(n => RoundPlan.oneshotDone(n));
+                const oneshotLater = oneshotKeys.filter(n => !dueThisRound[n] && !RoundPlan.oneshotDone(n));
                 const catchup = curRoundNo > ONESHOT_SLOT_MAX;
                 Utils.log("🗓️", `交卷型（当天第 ${curRoundNo} 轮${catchup ? "·补漏轮，没做过的全补一遍" : ""}）：本轮做 ${oneshotTodo.join("、") || "无"}`
                     + (oneshotLater.length
@@ -11035,7 +11185,8 @@ const __scBgKeepAlive = (function() {
                     if (roundWorked) {
                         const pcDone = Number(RewardsAuto.state.pcMax) > 0
                             && Number(RewardsAuto.state.pcProgress) >= Number(RewardsAuto.state.pcMax);
-                        if (pcDone && !RoundPlan.ONESHOT_KEYS.every(k => RoundPlan.oneshotDone(k))) {
+                        if (pcDone && !RoundPlan.ONESHOT_KEYS.filter(k => !RoundPlan.oneshotOff(k))
+                                .every(k => RoundPlan.oneshotDone(k))) {
                             GM_setValue("Config.oneshotForceDay", Utils.getTodayNum());
                         }
                     }
@@ -11211,8 +11362,11 @@ const __scBgKeepAlive = (function() {
         const coolLeft = API.searchCooldownLeft();
         let text = "🔍 PC 搜索诊断\n\n";
         text += `任务开关：${Utils.taskOn("Tasks.search") ? "开启" : "关闭"}\n`;
-        text += `搜索间隔：${Math.max(SEARCH_PACER.FLOOR_MS / 1000, pacer.min - SEARCH_PACER.JITTER_MS / 1000)} ~ ${pacer.min + SEARCH_PACER.JITTER_MS / 1000} 秒（对称随机 ±${SEARCH_PACER.JITTER_MS / 1000}，基准 ${pacer.min} 秒）\n`;
-        text += `间隔来源：Config.span（基准最低 ${SEARCH_PACER.SPAN_MIN_MS / 1000} 秒，不设上限；配更小会夹到 ${SEARCH_PACER.SPAN_MIN_MS / 1000} 秒）\n`;
+        const jp = Math.round(SEARCH_PACER.jitterPct() * 100);
+        const sLo = Math.max(Math.round(SEARCH_PACER.SEARCH_CYCLE_MIN_MS / 1000), Math.round(pacer.min * (1 - jp / 100)));
+        const sHi = Math.round(pacer.min * (1 + jp / 100));
+        text += `搜索间隔：${sLo} ~ ${sHi} 秒随机（基准 ${pacer.min} 秒 ±${jp}%，每轮还会整体偏快/偏慢 0.85~1.20 倍）\n`;
+        text += `间隔来源：Config.span（基准最低 ${SEARCH_PACER.SPAN_MIN_MS / 1000} 秒，不设上限；配更小会夹到 ${SEARCH_PACER.SPAN_MIN_MS / 1000} 秒）+ Config.spanJitter（浮动幅度 0~80%）\n`;
         text += `间隔自证：日志里的「本轮周期 N 秒」才是间隔；「等待 N 秒」是扣掉观察/复核后的剩余，比周期小是正常的\n`;
         text += `限流刹车：连续 ${SEARCH_PACER.NO_CREDIT_LIMIT / 60000} 分钟没记账则本轮收手（间隔本身不再拖慢）\n`;
         const readBase = Math.round(SEARCH_PACER.readSpanMs() / 1000);
@@ -11483,11 +11637,22 @@ const __scBgKeepAlive = (function() {
        两次开跑的间隔仍是 30 分钟（cron 每 30 分钟唤醒一次）。 */
     const CRON_JITTER = 5 * 60 * 1000;
     const CRON_FIRST_DELAY = 5 * 1000;
-    /* 「脚本没在跑」的判据：cron 每 30 分钟唤醒一次，每次唤醒开头都会写
-       Config.heartbeatAt。所以两次唤醒间隔超过 45 分钟，说明中间至少漏了一次 ——
+    /* 「脚本没在跑」的判据：cron 每 30 分钟唤醒一次，真正开跑时写一次 heartbeatAt。
+       两次开跑间隔超过这个阈值，说明中间至少漏了一整个周期 ——
        也就是脚本被停用 / 浏览器关过 / 系统休眠。这时清运行痕迹，从头开始。
-       阈值取 1.5 个周期（45min）：30min 正常间隔 + 15min 容差，避免定时器轻微延迟就误判。 */
-    const RESUME_GAP = 45 * 60 * 1000;
+
+       ⚠ 阈值必须盖住「轮间休息槽」：休息 N 槽 = 主动跳过 N 个唤醒，
+       两次开跑的正常间隔是 (1+N)×30 分钟。默认休息 0~1 槽时是 60 分钟，
+       所以这里默认 90 分钟（60 + 30 容差）。原来写死 45 分钟，
+       只要轮间休息了 1 槽，下次唤醒必然被判成「离开超过 45 分钟」并清缓存。
+       休息槽调大（restSlotsMax ≥ 2）时，把这个值一起调大，或者直接在面板改 Config.resumeGap。 */
+    const RESUME_GAP_MIN = 45;
+    const RESUME_GAP_MAX = 240;
+    const resumeGapMs = () => {
+        const v = Number(GM_getValue("Config.resumeGap", 90));
+        const m = Number.isFinite(v) && v > 0 ? v : 90;
+        return Math.max(RESUME_GAP_MIN, Math.min(RESUME_GAP_MAX, m)) * 60 * 1000;
+    };
     /* @crontab 每 30 分钟一次，正常唤醒只会落在 :00 / :30 这几分钟上。
        落在其它分钟 = 不是 cron 叫醒的，而是「脚本刚被启用 / 重新加载」时
        立刻跑了一次 —— 这种情况同样要清运行痕迹，否则停用前那一轮的锁会挡住。
@@ -11835,7 +12000,7 @@ const __scBgKeepAlive = (function() {
             const prevBoot = Number(GM_getValue("Config.bootId", 0)) || 0;
             const prevAt = Math.max(Number(GM_getValue("Config.heartbeatAt", 0)) || 0, this.lastRun());
             const gapMs = prevAt > 0 ? (now - prevAt) : 0;
-            const offlineLong = gapMs > RESUME_GAP;
+            const offlineLong = gapMs > resumeGapMs();
             const bootChanged = boot > 0 && prevBoot > 0 && boot !== prevBoot;
             /* 不是 cron 叫醒的：脚本刚被启用、或被重新加载，等价于新会话 */
             const offGrid = this.wakeIsOffGrid(now);
@@ -11851,7 +12016,7 @@ const __scBgKeepAlive = (function() {
                 else if (offGrid) why = "脚本刚启用或重新加载（非定时唤醒）";
                 else if (justLoaded) why = "脚本刚被重新启用（距上次唤醒不到 90 秒）";
                 else if (ownerDead) why = "上一轮的执行上下文已被销毁";
-                else why = `离开超过 ${Math.round(RESUME_GAP / 60000)} 分钟（脚本停用过 / 电脑睡眠过）`;
+                else why = `离开超过 ${Math.round(resumeGapMs() / 60000)} 分钟（脚本停用过 / 电脑睡眠过）`;
                 this.resetRoundState(`检测到新的会话（${why}），已清除上一段的运行锁与缓存，本轮从头开始`);
             }
             if (boot > 0) GM_setValue("Config.bootId", boot);
@@ -11968,7 +12133,12 @@ const __scBgKeepAlive = (function() {
                 RoundPlan.setRest(sd.rest);
                 GM_setValue("Config.cronLastRun", now);
                 this.state("idle");
-                Utils.log("💤", `轮间休息中（还剩 ${sd.rest} 个唤醒槽，约 ${sd.rest * CRON_WAKE_MS / 60000} 分钟）：不打开浏览器、不发任何请求`);
+                /* rest 是「本次槽用完之后还剩几个」（v1.3.5 改文案）。
+                   旧版一律写「还剩 N 个槽，约 N 分钟」，N=0 时就成了
+                   「还剩 0 个唤醒槽，约 0 分钟：不打开浏览器」——自相矛盾，看着像该开跑却没跑。 */
+                Utils.log("💤", sd.rest > 0
+                    ? `轮间休息中（本次跳过，后面还有 ${sd.rest} 个槽、约 ${sd.rest * CRON_WAKE_MS / 60000} 分钟）：不打开浏览器、不发任何请求`
+                    : `轮间休息中（本次是最后一个槽，下一次唤醒正常开跑）：不打开浏览器、不发任何请求`);
                 return { ran: false, reason: "rest" };
             }
 

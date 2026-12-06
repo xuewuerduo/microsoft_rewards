@@ -103,9 +103,9 @@
                                 间隔内直接复用启动时的结果，不重查 GitHub、不重下包）
  可选 SC_CALIB_WAIT_SEC        已废弃（保留只为兼容旧配置）：v0.81 起不再等「首轮心跳」，
                                 四个账号部署完就校准；比对是只读的。
-                                ⚠️ v1.0.0 起脚本不再读计划里的 hold（暂缓开跑），校准期间
-                                「不会抢先开跑」这条保证已不存在；改为先看脚本自己的
-                                「本轮进入执行流程/本轮结束」日志判轮次空窗，最多等 60 秒。
+                                v1.0.0 起脚本按自己的 @crontab 唤醒、不读计划，所以没有
+                                「暂缓开跑」这回事；改看脚本的「本轮进入执行流程/本轮结束」
+                                日志判轮次空窗，最多等 60 秒。
  可选 BROWSER_MAX_AGE_HOURS    沿用的浏览器「寿命」上限（默认 6 小时；0=不限制）。
                                 超过就关掉重建：跨天/崩溃残留的实例常带着失效的登录态
                                 和被冻结的扩展后台，「进程活着」不等于「还能干活」。
@@ -192,7 +192,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.19"
+__version__ = "1.2.21"
 
 import os
 import re
@@ -439,8 +439,6 @@ SC_CALIB_WAIT_SEC = int(os.getenv("SC_CALIB_WAIT_SEC", "180") or 180)
 # 校准前等「正在跑的那一轮跑完」的上限秒数：校准会重建后台上下文，
 # 中途插进去会把那一轮掐断（线上 20:45 long 那轮就是这么丢的）
 SC_CALIB_ROUND_WAIT = int(os.getenv("SC_CALIB_ROUND_WAIT", "300") or 300)
-# 计划里「暂缓开跑」标记的有效期（秒）：zy.py 崩了也不会把脚本永久卡住
-PLAN_HOLD_TTL = int(os.getenv("PLAN_HOLD_TTL", "900") or 900)
 
 # 🖥️ 显示模式（默认无头浏览器省资源；检测未登录时按需拉起 noVNC 桌面让用户登录）
 # HEADLESS_MODE: auto(默认) / always(永远无头) / gui(始终带界面)
@@ -3632,20 +3630,14 @@ def _pre_task_calibrate(browsers, plan=None, max_wait=None):
          reload（同路径同 ID，脚本与 Cookie 授权都保留，不重启浏览器、不重开 profile）；
       ③ 扩展一致后继续校准用户脚本版本。
     所以这里既不查 GitHub、也不下 5MB 包 —— 4 个账号只剩「读版本 + 可能 reload」。
-    ⚠️ v1.0.0 起脚本按自己的 @crontab 每 30 分钟唤醒，**不再读计划里的 hold**，
-       「校准期间脚本不会抢先开跑」这条保证已经不存在；改成看脚本的
-       「本轮进入执行流程 / 本轮结束」日志判断轮次空窗，最多等 60 秒，
-       等不到就照做（最多掐断一轮，20 分钟后 cron 自然重来，任务幂等）。
+    v1.0.0 起脚本按自己的 @crontab 每 30 分钟唤醒，不读计划，所以没有任何「先拦住、
+    再放行」的手段；只能靠看脚本的「本轮进入执行流程 / 本轮结束」日志判轮次空窗，
+    最多等 60 秒，等不到就照做（最多掐断一轮，20 分钟后 cron 自然重来，任务幂等）。
     max_wait 保留仅为兼容旧调用。
     """
     targets = [(n, p, u) for n, u, _pid, p, _r in browsers
                if p and not _ACCOUNT_DONE.get(n)]
     if not targets:
-        # 没有可校准对象也必须放行，否则 hold 只能靠有效期兜底，白耽误一个执行点
-        try:
-            set_plan_hold(False)
-        except Exception:
-            pass
         return
     if _CALIBRATED.is_set():
         return
@@ -3662,7 +3654,7 @@ def _pre_task_calibrate(browsers, plan=None, max_wait=None):
                     "仍按本地目录比对 → 检查脚本更新")
     try:
         # reload 扩展 / reload 用户脚本都会重建脚本猫后台上下文，正有一轮在跑就等它跑完。
-        # 校准在 hold 期间做，通常这里立即返回；最多等 60 秒，等不到照做（任务幂等）。
+        # 没有 hold 可等，只能靠轮次空窗；最多等 60 秒，等不到照做（任务幂等）。
         wait_sec = min(SC_CALIB_ROUND_WAIT, 60)
         if not _wait_rounds_idle(wait_sec):
             logger.warning(f"⚠️ 有账号正在执行本轮任务（等了 {int(wait_sec)} 秒）："
@@ -3676,15 +3668,9 @@ def _pre_task_calibrate(browsers, plan=None, max_wait=None):
             ths.append(t)
         for t in ths:
             t.join(timeout=300)
-        logger.info("🧩 开跑前校准结束，放行任务（本次运行不再重复检查）")
+        logger.info("🧩 开跑前校准结束（本次运行不再重复检查）")
     finally:
         _CALIBRATED.set()
-        # 无论校准成功、失败还是被跳过，都必须放行脚本 —— 否则 hold 只能靠有效期兜底，
-        # 白白耽误一个执行点。
-        try:
-            set_plan_hold(False)
-        except Exception as e:
-            logger.warning(f"⚠️ 解除「暂缓开跑」标记失败（脚本会在有效期后自行放行）: {e}")
 
 
 def launch_chrome(user_dir: str, port: int = 0, headless: bool = True):
@@ -5779,10 +5765,6 @@ def _verify_plan_http(port: int = 0):
     return True
 
 
-# 最近一次写出的计划体：set_plan_hold() 要在原样基础上只改 hold 字段
-_PLAN_LAST = {}
-
-
 def _write_plan_text(text: str) -> list:
     """把计划体写到所有出口（/app/data、noVNC 静态目录、websockify 目录）"""
     dests = list(RUN_PLAN_FILES)
@@ -5802,12 +5784,12 @@ def _write_plan_text(text: str) -> list:
     return ok
 
 
-def write_run_plan(plan: dict, run_seconds: int, hold: bool = False):
+def write_run_plan(plan: dict, run_seconds: int):
     """写出本次计划，供「脚本猫」在 [开机时刻, 收工时刻] 之间二次随机执行。
 
-    hold=True 时在计划里带一个「暂缓开跑」标记：脚本读到它就先不跑，只敲心跳，
-    等 zy.py 把「装扩展 / 装脚本 / 版本校准」全做完再放行。这样校准永远发生在
-    任务真正开跑之前，不会掐断已经开始的那一轮。
+    计划里不再有「暂缓开跑」（hold）字段：v1.0.0 起脚本按自己的 @crontab 唤醒、
+    不读计划，写了也没人看。校准与开跑的先后全靠 `_wait_rounds_idle` 看轮次空窗，
+    等不到就照做（任务幂等，最坏掐断一轮，下个 cron 自己重来）。
     """
     dl = plan.get("deadline")
     # 收工时刻同时写进端口表（浏览器一开就发），脚本据此接管运行时段 ——
@@ -5826,48 +5808,16 @@ def write_run_plan(plan: dict, run_seconds: int, hold: bool = False):
         "runUntil": dl.isoformat(timespec="seconds") if dl else None,
         "runSeconds": run_seconds,
         "ts": int(time.time() * 1000),
-        "hold": bool(hold),
-        "holdUntil": int((time.time() + PLAN_HOLD_TTL) * 1000) if hold else 0,
     }
-    _PLAN_LAST.clear()
-    _PLAN_LAST.update(data)
     text = json.dumps(data, ensure_ascii=False, indent=2)
     ok = _write_plan_text(text)
     logger.info(f"📋 任务计划：开机 {plan['start_at']:%H:%M}"
                 + (f"，收工 {dl:%H:%M}" if dl else "")
                 + f"；已写入 {len(ok)} 处（{('、'.join(ok)) or '无'}）"
-                + (f"；🕘 已同步给脚本（端口表 runUntil={dl:%H:%M}，脚本不再看面板 winTime）" if dl else "")
-                + (f"；⏸️ 已置「暂缓开跑」（{PLAN_HOLD_TTL} 秒内失效），等版本校准完再放行" if hold else ""))
+                + (f"；🕘 已同步给脚本（端口表 runUntil={dl:%H:%M}，脚本不再看面板 winTime）" if dl else ""))
     # 关键一步：自己挂独立端口的只读接口（不占 GUI 的 8080），脚本猫从这里读
     port = ensure_plan_http(text)
     _verify_plan_http(port)
-
-
-def set_plan_hold(hold: bool, ttl: int = 0):
-    """改写计划里的「暂缓开跑」标记（校准前拦一下，校准完立刻放行）。
-
-    只改这一个字段并重写同一份计划，不动开机/收工时刻，所以脚本侧的排程不会因此重算。
-    ⚠️ v1.0.0 起脚本按自己的 @crontab 每 30 分钟唤醒、不再读计划，
-       所以 hold 对新脚本**无效**，保留只为「回退到 v0.90 及更早」时还能拦一下。
-    """
-    data = dict(_PLAN_LAST)
-    if not data:
-        return False
-    ttl = ttl or PLAN_HOLD_TTL
-    data["hold"] = bool(hold)
-    data["holdUntil"] = int((time.time() + ttl) * 1000) if hold else 0
-    data["ts"] = int(time.time() * 1000)
-    _PLAN_LAST.clear()
-    _PLAN_LAST.update(data)
-    text = json.dumps(data, ensure_ascii=False, indent=2)
-    _write_plan_text(text)
-    ensure_plan_http(text)
-    if hold:
-        logger.info(f"⏸️ 已置「暂缓开跑」标记（{ttl} 秒后自动失效，防脚本被永久卡住）")
-    else:
-        logger.info("🔓 已放行：计划里的「暂缓开跑」已解除"
-                    "（v1.0.0 起脚本不读计划，此行仅作记录）")
-    return True
 
 
 def main():
@@ -5997,8 +5947,8 @@ def main():
         # 计划文件里的开机时刻仍写最早账号的时刻，供排查；脚本不读它
         plan["start_at"] = min(acct_starts.values())
 
-    # 计划文件在所有账号开机时刻都定好后一次性写出（hold=校准期间暂缓开跑）
-    write_run_plan(plan, run_seconds, hold=bool(SC_AUTO_UPDATE or SC_EXT_UPDATE))
+    # 计划文件在所有账号开机时刻都定好后一次性写出
+    write_run_plan(plan, run_seconds)
 
     # 启动浏览器前先定好每账号的当日搜索词（热搜 → AI 改写 → 分发；失败用热搜兜底）
     try:
@@ -6398,18 +6348,12 @@ def main():
         threading.Thread(target=_no_run_watch, name="no-run-watch", daemon=True).start()
 
     # 🧩 开跑前一次性版本校准（脚本 + 扩展插件）：
-    #    写计划时仍然会置「暂缓开跑」，v1.0.0 之前的脚本会读到它、不会抢先开跑；
-    #    v1.0.0 起脚本不读计划了，全靠 _wait_rounds_idle 看轮次空窗兜住。
+    #    v1.0.0 起脚本按自己的 @crontab 唤醒、不读计划，所以没有「暂缓开跑」这种东西；
+    #    校准与开跑的先后全靠 _wait_rounds_idle 看轮次空窗，等不到就照做（任务幂等）。
     #    四个账号部署完就立刻校准，不再等「脚本猫首轮心跳」。
     if (SC_AUTO_UPDATE or SC_EXT_UPDATE) and browsers:
         threading.Thread(target=_pre_task_calibrate, args=(browsers, plan, 0),
                          name="pre-task-calibrate", daemon=True).start()
-    else:
-        # 没有可校准的对象（或校准被环境变量关掉）：立刻放行，别让脚本白等
-        try:
-            set_plan_hold(False)
-        except Exception:
-            pass
 
     try:
         # 保持运行，等待「脚本猫-微软积分商城签到脚本」完成（心跳每 1 小时汇报一次；全部账号完成后提前退出）
