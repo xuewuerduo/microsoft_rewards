@@ -54,7 +54,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.20"
+PROBE_VERSION = "1.0.21"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -78,9 +78,9 @@ def _env_int(name, default):
 
 DS_SEARCH = os.getenv("DS_SEARCH", "auto").strip().lower()      # auto=有官方 key 就用；0=关
 DS_SEARCH_URL = os.getenv("DS_SEARCH_URL", "https://api.deepseek.com/v1/tools/search").strip()
-DS_SEARCH_QUERY = os.getenv("DS_SEARCH_QUERY", "今日热搜 热门话题").strip()[:120]
+DS_SEARCH_QUERY = os.getenv("DS_SEARCH_QUERY", "今天 热点事件 最新进展").strip()[:120]
 DS_SEARCH_DAYS = max(1, min(7, _env_int("DS_SEARCH_DAYS", 3)))
-DS_SEARCH_COUNT = max(5, min(50, _env_int("DS_SEARCH_COUNT", 40)))
+DS_SEARCH_COUNT = max(5, min(50, _env_int("DS_SEARCH_COUNT", 50)))
 DS_SEARCH_KEEP = max(5, min(50, _env_int("DS_SEARCH_KEEP", 30)))
 DS_SEARCH_TIMEOUT = max(5, min(40, _env_int("DS_SEARCH_TIMEOUT", 15)))
 # 配额：今天 / 昨天 / 前天。`after:` 只到「天」，所以先粗筛、拿到结果再按 date 精分组。
