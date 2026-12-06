@@ -45,6 +45,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -58,6 +59,33 @@ PROBE_VERSION = "1.0.19"
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
 COMPARE_DEFAULT = "deepseek-chat,deepseek-flash"
+
+
+# ── DeepSeek 官方搜索（只在预演里试，**不写进 zy.py**）──
+# 用它独立的 Search API（POST /v1/tools/search），不占模型额度：
+# 5 元/1000 次成功请求（≈0.005 元一次），失败或无结果不计费，count 不影响单价。
+# 它返回的是「新闻网页标题」而不是榜单条目，媒体腔更重，所以这里只当**补充**：
+# 榜单词在前、它跟在后面，混进同一个池子看效果；觉得好用再决定要不要进 zy.py。
+
+
+def _env_int(name, default):
+    """环境变量取整数：写错（空串/带单位/非数字）就用默认值，别让预演直接崩。"""
+    try:
+        return int(float(str(os.getenv(name, "")).strip()))
+    except Exception:
+        return default
+
+
+DS_SEARCH = os.getenv("DS_SEARCH", "auto").strip().lower()      # auto=有官方 key 就用；0=关
+DS_SEARCH_URL = os.getenv("DS_SEARCH_URL", "https://api.deepseek.com/v1/tools/search").strip()
+DS_SEARCH_QUERY = os.getenv("DS_SEARCH_QUERY", "今日热搜 热门话题").strip()[:120]
+DS_SEARCH_DAYS = max(1, min(7, _env_int("DS_SEARCH_DAYS", 3)))
+DS_SEARCH_COUNT = max(5, min(50, _env_int("DS_SEARCH_COUNT", 40)))
+DS_SEARCH_KEEP = max(5, min(50, _env_int("DS_SEARCH_KEEP", 30)))
+DS_SEARCH_TIMEOUT = max(5, min(40, _env_int("DS_SEARCH_TIMEOUT", 15)))
+# 配额：今天 / 昨天 / 前天。`after:` 只到「天」，所以先粗筛、拿到结果再按 date 精分组。
+DS_SEARCH_QUOTA = (0.60, 0.30, 0.10)
+_CLEAN_PAT = re.compile(r'[^\u4e00-\u9fa5a-zA-Z0-9]')
 
 # 热榜接口有频率限制（连续跑几次就 429），词池缓存到临时目录，调比例时不用重复抓
 CACHE = Path(tempfile.gettempdir()) / "wrjf-hotwords-pool.json"
@@ -209,9 +237,9 @@ def env_report(zy, src, ratio_note=""):
         ("direct_len", f"{zy.HOTWORD_DIRECT_MINLEN}~{zy.HOTWORD_DIRECT_MAXLEN}字",
          "环境变量" if (os.getenv("HOTWORD_DIRECT_MINLEN") or
                         os.getenv("HOTWORD_DIRECT_MAXLEN")) else "内置默认"),
-        ("DS_SEARCH", getattr(zy, "DS_SEARCH", "?"),
+        ("DS_SEARCH(预演补充源)", DS_SEARCH,
          "环境变量" if os.getenv("DS_SEARCH") else "内置默认 auto（有官方 key 就用）"),
-        ("DS_SEARCH 窗口", f"{getattr(zy, 'DS_SEARCH_DAYS', '?')} 天",
+        ("DS_SEARCH 窗口", f"{DS_SEARCH_DAYS} 天 / 今天为主",
          "环境变量 DS_SEARCH_DAYS" if os.getenv("DS_SEARCH_DAYS") else "内置默认"),
     ]
     print(f" AI_CONFIG 来源：{src or '未配置'}"
@@ -327,7 +355,10 @@ def load_zy():
 
 def diagnose(zy):
     """池子空了才最需要它：逐个热榜源看状态码——到底是 DNS、代理、证书，还是 429。
-    只连端口 / 读状态码，不调用 AI（不花 token）。"""
+    只连端口 / 读状态码，不调用 AI（不花 token）。
+
+    唯一会花钱的一行是最后的「DeepSeek 搜索」：它要真实发一次 Search API 请求
+    才能知道取不取得到词，成功才计费 0.005 元、无结果不计费。不想花就 DS_SEARCH=0。"""
     from urllib.parse import urlparse
 
     print("\n🔍 连通性诊断（按优先级逐个源）")
@@ -338,13 +369,6 @@ def diagnose(zy):
 
     codes, alive = {}, []
     for i, src in enumerate(zy.HOTBOARD_SOURCES, 1):
-        # DeepSeek 搜索是特殊源（POST + Bearer + 按日期配额挑），没配官方 key 时
-        # 主流程会静默跳过；这里说清原因，免得看到「8 个源」却只有 7 个有结果。
-        if src.get("adapter") == "ds_search":
-            _ready, _why = zy._ds_search_ready()
-            if not _ready:
-                print(f"  {i}. {src['name']:<12} 跳过（{_why}）")
-                continue
         # 直接复用抓取函数：它会自己处理 GET/POST、body、Referer，
         # 也就能把掘金（POST 分类流）和别的源放在同一张表里测
         if src.get("single"):
@@ -380,6 +404,26 @@ def diagnose(zy):
         except Exception as e:
             print(f"  {label:<14} ✗ {type(e).__name__}: {e}")
 
+    # 补充源单列一行：它不在 zy.HOTBOARD_SOURCES 里（只在预演里试），
+    # 所以不能跟着上面的循环编号。会真实调一次 Search API（成功才计 0.005 元）。
+    _i = len(zy.HOTBOARD_SOURCES) + 1
+    _label = f"{_i}. DeepSeek 搜索"
+    _ready, _why = ds_search_ready(zy)
+    if not _ready:
+        print(f"  {_label:<14} 跳过（{_why}）")
+    else:
+        _t0 = time.time()
+        _w, _err, _by = ds_search_words(zy)
+        _dt = time.time() - _t0
+        if _w:
+            _seg = " / ".join(f"{_day_label(k)} {v}" for k, v in sorted(_by.items()))
+            # 不进 alive：那行「可用源」说的是 zy.py 真正会用的榜单源，
+            # 这个补充源只在预演里加词，混进去会让人以为容器也用它。
+            print(f"  {_label:<14} OK   {_dt:>4.1f}s  解析出 {len(_w):>3} 条  [{_seg}]"
+                  "  ← 仅预演补充")
+        else:
+            print(f"  {_label:<14} ✗    {_dt:>4.1f}s  {_err}")
+
     if has_ai_key(zy):
         try:
             base = next((p["base_url"] for p in zy._ai_providers()
@@ -407,6 +451,178 @@ def diagnose(zy):
           "（; 分隔多个，自动排到最后兜底）")
 
 
+def ds_search_ep(zy):
+    """从 AI_CONFIG 的通道链里找第一家有 DeepSeek 官方 key 的，拼出独立 Search API 地址。
+
+    返回 (endpoint, key)；没有官方 key 时返回 (DS_SEARCH_URL, "")。
+    为什么不写死 api.deepseek.com：配置里可能填的是镜像/代理域名，key 只在那个域名有效。"""
+    try:
+        provs = zy._ai_providers()
+    except Exception:
+        provs = []
+    for p in provs:
+        key = str(p.get("api_key") or "").strip()
+        base = str(p.get("base_url") or "").strip().rstrip("/")
+        if not key or "deepseek" not in base.lower():
+            continue
+        root = base
+        while True:                     # 兼容 base 写成 .../v1 或 .../v1/chat/completions
+            for suf in ("/chat/completions", "/v1"):
+                if root.endswith(suf):
+                    root = root[: -len(suf)]
+                    break
+            else:
+                break
+        return root.rstrip("/") + "/v1/tools/search", key
+    return DS_SEARCH_URL, ""
+
+
+def ds_search_ready(zy):
+    """这个补充源该不该跑。返回 (ready, 原因)：auto 下没有官方 key 就不跑（别白等一次超时）。"""
+    if DS_SEARCH in ("0", "off", "false", "no"):
+        return False, "DS_SEARCH=0 已关闭"
+    _ep, key = ds_search_ep(zy)
+    if not key:
+        return False, "链上没有 DeepSeek 官方 key"
+    return True, ""
+
+
+def _day_label(off):
+    """「几天前」的显示写法：0/1/2 直接说今天/昨天/前天，没日期的单独标出来。"""
+    return {0: "今天", 1: "昨天", 2: "前天", 999: "无日期"}.get(off, f"{off}天前")
+
+
+def _ds_date_offset(s):
+    """结果里的发布时间是 UTC 的 RFC3339，换算成「几天前」（0=今天）。解析不了返回 None。"""
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(s).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (datetime.now().astimezone().date() - dt.astimezone().date()).days
+    except Exception:
+        return None
+
+
+def ds_search_words(zy):
+    """调 DeepSeek 独立 Search API，返回「今天为主、前 1~2 天补足」的标题。
+
+    两步筛时间（`after:` 只到「天」）：
+      ① 请求带 after:<今天-DAYS>，服务端粗筛，也顺手把更早的旧文挡在计费之外；
+      ② 拿到结果用每条自带的 date 分组成「今天/昨天/前天」，按 60/30/10 配额挑，
+         配额没用完就按日期顺序往下补 —— 尽量今天，不足才往回补。
+    返回 (标题列表, 错误串, {几天前: 选中几条})。"""
+    ep, key = ds_search_ep(zy)
+    if not key:
+        return [], "未配 DeepSeek key", {}
+    since = (datetime.now() - timedelta(days=DS_SEARCH_DAYS)).strftime("%Y-%m-%d")
+    body = json.dumps({
+        "query": f"{DS_SEARCH_QUERY} after:{since}"[:128],
+        "count": DS_SEARCH_COUNT,
+        "ori_question": DS_SEARCH_QUERY[:128],
+    }, ensure_ascii=False).encode()
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+               "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                             "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
+    try:
+        req = urllib.request.Request(ep, data=body, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=DS_SEARCH_TIMEOUT) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+    except urllib.error.HTTPError as e:
+        return [], f"HTTP {e.code}", {}
+    except Exception as e:
+        return [], type(e).__name__, {}
+
+    results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(results, list) or not results:
+        return [], "empty", {}
+
+    groups = {}                          # {几天前: [(分数, 权威度, 标题)]}
+    for it in results:
+        if not isinstance(it, dict):
+            continue
+        title = str(it.get("title") or "").strip()
+        if not title:
+            continue
+        off = _ds_date_offset(it.get("date"))
+        try:
+            score = float(it.get("rerank_score") or 0)
+        except Exception:
+            score = 0.0
+        try:
+            auth = float(it.get("authority") or 0)
+        except Exception:
+            auth = 0.0
+        if off is None:
+            # 没日期的：只有官方口径「≥1.5 为优质」里的高分才收，且排在所有日期组之后
+            if score < 2.0:
+                continue
+            off = 999
+        if off < 0 or (off != 999 and off >= DS_SEARCH_DAYS):
+            continue                     # after: 的边界可能带回更早的，按天再筛一次
+        groups.setdefault(off, []).append((score, auth, title))
+
+    picked, by_day, seen = [], {}, set()
+
+    def take(off, cap):
+        """从这一组按「分数降序、权威度降序」取到 cap 条**新增**为止。
+
+        名额算的是「真正加进去的条数」，不是「扫过的条数」—— 否则第二轮补位时
+        前面已经选过的条目会把名额吃掉（实测会导致 keep 30 只凑到 27）。"""
+        if cap <= 0:
+            return
+        added = 0
+        for _s, _a, t in sorted(groups[off], key=lambda x: (-x[0], -x[1])):
+            if added >= cap:
+                break
+            k = _CLEAN_PAT.sub("", t)[:6]
+            if not k or k in seen:
+                continue
+            seen.add(k)
+            picked.append(t)
+            added += 1
+            by_day[off] = by_day.get(off, 0) + 1
+
+    for i, off in enumerate(sorted(groups)):        # 第一轮：按配额
+        take(off, int(round(DS_SEARCH_KEEP * (DS_SEARCH_QUOTA[i] if i < len(DS_SEARCH_QUOTA) else 0))))
+    if len(picked) < DS_SEARCH_KEEP:                # 第二轮：配额没用完，按日期顺序把剩下的补进来
+        for off in sorted(groups):
+            if len(picked) >= DS_SEARCH_KEEP:
+                break
+            take(off, DS_SEARCH_KEEP - len(picked))
+    return picked, "" if picked else "empty", by_day
+
+
+def merge_ds_words(zy, pool):
+    """把补充源的词并进榜单池，并打一行能直接对照的日志。返回新的 pool。
+
+    只在预演里做 —— zy.py 一个字没动，所以面板/容器的真实取词完全不受影响。"""
+    ready, why = ds_search_ready(zy)
+    if not ready:
+        print(f"🔎 DeepSeek 搜索：跳过（{why}）")
+        return pool
+    t0 = time.time()
+    words, err, by_day = ds_search_words(zy)
+    dt = time.time() - t0
+    if not words:
+        print(f"🔎 DeepSeek 搜索：没取到（{err}，{dt:.1f}s，无结果不计费）")
+        return pool
+    seen = {_CLEAN_PAT.sub("", w)[:6] for w in pool}
+    fresh = []
+    for w in words:
+        k = _CLEAN_PAT.sub("", w)[:6]
+        if k and k not in seen:
+            seen.add(k)
+            fresh.append(w)
+    since = (datetime.now() - timedelta(days=DS_SEARCH_DAYS)).strftime("%Y-%m-%d")
+    parts = [f"{_day_label(off)} {n}" for off, n in sorted(by_day.items())]
+    print(f"🔎 DeepSeek 搜索：取回 {len(words)} 条（{' / '.join(parts)}），"
+          f"去重后新增 {len(fresh)} 条，{dt:.1f}s"
+          f"（查询「{DS_SEARCH_QUERY} after:{since}」，count={DS_SEARCH_COUNT}）")
+    return pool + fresh
+
+
 def load_pool(minutes, refresh, zy):
     """抓词池，带分钟级缓存：调比例/账号时不用重复打接口（热榜接口会 429 限流）。"""
     if minutes > 0 and not refresh and CACHE.exists():
@@ -419,6 +635,9 @@ def load_pool(minutes, refresh, zy):
         except Exception:
             pass
     pool, clean = zy._fetch_hot_pool()
+    # 补充源：DeepSeek 官方搜索（只加在预演的池子里，zy.py 没动）。
+    # 放在榜单之后，条目也不参与「直采」（clean_pool 只收实体词平台）。
+    pool = merge_ds_words(zy, pool)
     if pool:
         try:
             CACHE.write_text(json.dumps({"at": int(time.time() * 1000),
