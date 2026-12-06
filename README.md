@@ -9,7 +9,7 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.3** | 第 4 行 `// @version` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.4** | 第 4 行 `// @version` |
 | 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.19 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
@@ -101,7 +101,14 @@
    旋钮在 UserConfig → Config：`searchRoundMax`（默认 4 次/轮）、`readRoundMax`（默认 2 篇/轮）、
    `restSlotsMin` / `restSlotsMax`（默认 0~1 槽）、`skipTailHour`（默认 18）、
    `oneshotWaitMin`（默认 300 分钟）。
-5. 全部任务达标 → 脚本发 `🎉 今日任务已全部完成` → `zy.py` 打运行情况并关浏览器。
+5. **真实浏览掩护（v1.3.4，默认关闭）**：搜索任务本身是纯 HTTP —— 取结果页 HTML 抽 `IG`、
+   再打两次上报，全程不开页面、不点结果。想让它「更像人」可以打开 `realBrowse`：
+   每轮收尾前掷一次（默认 25%，一天最多 3 次），中了就用 CDP 打开本轮某个搜索词的
+   结果页，**随机滚动 2~4 次、停留 8~20 秒后关掉**，不点任何链接。
+   日志：`👀 真实浏览掩护：打开「xxx」的结果页，滚动 3 次、停留 14 秒后关闭（今天第 1 次）`。
+   失败只写 `🟡` 一行，不影响本轮收尾；没掷中或没搜过词的那轮完全不出现。
+   旋钮：`realBrowse`（默认关）、`realBrowseRate`（0.25）、`realBrowseMaxDay`（3）。
+6. 全部任务达标 → 脚本发 `🎉 今日任务已全部完成` → `zy.py` 打运行情况并关浏览器。
 
 正常收工的样子：
 

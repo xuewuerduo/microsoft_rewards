@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.3
+// @version      1.3.4
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -140,6 +140,23 @@ Config:
         min: 1
         max: 10
         unit: 篇
+    realBrowse:
+        title: 真实浏览掩护(每轮结束小概率用 CDP 打开本轮某次搜索的结果页，滚动几次、停留 8~20 秒再关闭；默认关闭)
+        type: checkbox
+        default: false
+    realBrowseRate:
+        title: 真实浏览-每轮掷中的概率(0~1，默认0.25；约每 4 轮一次，一天 2~3 次)
+        type: number
+        default: 0.25
+        min: 0
+        max: 1
+    realBrowseMaxDay:
+        title: 真实浏览-每天最多几次(默认3；防止连续掷中把标签页开多了)
+        type: number
+        default: 3
+        min: 0
+        max: 10
+        unit: 次
     oneshotWaitMin:
         title: 交卷型任务最晚等待(分钟，默认300；从当天首轮算起超过这么久，槽位没到也一律开做)
         type: number
@@ -2340,7 +2357,8 @@ const __scBgKeepAlive = (function() {
            避免某个任务拿到令牌后，后续无关的开页请求也搭车通过。 */
         ALLOW_REASONS: {
             "card-cdp": "带锁卡片 / 应用内搜索卡（必须 CDP 真搜索）",
-            "desktop": "桌面应用专属任务（必须切应用 UA）"
+            "desktop": "桌面应用专属任务（必须切应用 UA）",
+            "real-browse": "真实浏览掩护（低频打开一次搜索结果页，用完即关）"
         },
         _allowOnce: "",
 
@@ -2485,6 +2503,15 @@ const __scBgKeepAlive = (function() {
             }
             this._rememberOwned(targetId);
             return await this.waitPage(targetId, targetUrl);
+        },
+
+        /* 真实浏览掩护（v1.3.4）专用入口：走同一套「令牌 + 静默后台开页」通道，
+           但**不看 todayDone** —— 封盘的意思是「不再为任务开页」，
+           掩护浏览不属于任务，封盘后仍然允许，否则这个功能一天都跑不到一次。
+           调用方负责用完 closeOwned([page.id])，不要留在浏览器里。 */
+        async browse(url) {
+            if (!this.grantOnce("real-browse")) return null;
+            return await this.openSilent(url);
         },
 
         async waitPage(targetId, url) {
@@ -9007,6 +9034,37 @@ const __scBgKeepAlive = (function() {
             return this._share(n, 0, hi);
         },
 
+        /* ── 真实浏览掩护（v1.3.4，默认关闭）──
+           搜索任务本身是纯 HTTP：GET 结果页取 HTML 抽 IG，再打两次上报，全程不开页面。
+           这里补一个「极低频率的真实浏览」：每轮结束掷一次，中了就用 CDP 打开
+           本轮某次搜索的结果页，随机滚动 2~4 次、停留 8~20 秒再关掉。
+           默认 25%（约 4 轮一次、一天 2~3 次），单次代价 20 秒以内。
+           为什么不做成「每次都开页」：PC 搜索计分只看上报，开页不加分；
+           而连续整页导航比纯请求更像机器行为，还会把分轮时间挤乱。 */
+        realBrowseDue() {
+            if (!Utils.flag("Config.realBrowse", false)) return false;
+            const capRaw = Number(GM_getValue("Config.realBrowseMaxDay", 3));
+            const cap = Number.isFinite(capRaw) ? Math.max(0, Math.min(10, capRaw)) : 3;
+            if (this.realBrowseUsed() >= cap) return false;
+            const rateRaw = Number(GM_getValue("Config.realBrowseRate", 0.25));
+            const rate = Math.max(0, Math.min(1, Number.isFinite(rateRaw) ? rateRaw : 0.25));
+            if (!(rate > 0)) return false;
+            return Math.random() < rate;
+        },
+
+        /* 今天已经掩护了几次。跨天自动归零，不写死日期就不用迁移。 */
+        realBrowseUsed() {
+            const box = GM_getValue("Config.realBrowseDay", null);
+            if (!box || Number(box.day) !== Utils.getTodayNum()) return 0;
+            return Math.max(0, Number(box.n) || 0);
+        },
+
+        markRealBrowse() {
+            const n = this.realBrowseUsed() + 1;
+            GM_setValue("Config.realBrowseDay", { day: Utils.getTodayNum(), n });
+            return n;
+        },
+
         /* ── 轮间休息 ──
            restSlots 是「接下来还要空几个唤醒槽」，跑完一轮才掷一次。
            用槽数而不是时间戳：唤醒网格偶尔晚几十秒，按槽计不会越走越偏，
@@ -9829,6 +9887,9 @@ const __scBgKeepAlive = (function() {
             } catch (_) {}
             const usedQueries = new Set();
             RewardsAuto.usedQueries = usedQueries;   // 给话题链用：链里已搜过的词直接跳过，不打断链
+            /* 打上轮次戳：真实浏览掩护只在「本轮真的搜过词」时才开页，
+               否则会拿上一轮遗留的词去打开一个跟本轮无关的页面。 */
+            RewardsAuto.queriesRound = RoundPlan.roundNo();
             const pickPoolWord = () => RewardsAuto.searchPool[Utils.randomRange(0, RewardsAuto.searchPool.length - 1)];
 
             Utils.log("🔍", `单轮搜索 ${deadlineMin} 分钟，${share >= needed ? "本轮做满（收尾时段/剩余不多，不再分份额）" : `本轮份额 ${share} 次（还差约 ${needed} 次，余下留给后面的轮）`}，间隔 ${Math.round(gap / 1000)}±${SEARCH_PACER.JITTER_MS / 1000} 秒，还差 ${Math.max(0, max - progress)} 分`);
@@ -9968,6 +10029,59 @@ const __scBgKeepAlive = (function() {
                     `搜索未满 PC: ${progress}/${max}，本轮 ${attempts} 次搜索、记账 ${credits} 次（${hitRate}%），用时 ${elapsed}s，最大间隔 ${Math.round(peakGap / 1000)}s（剩余配额留到下一次定时唤醒）`);
                 this.save();
             }
+        },
+
+        /* 真实浏览掩护（v1.3.4，默认关闭）：本轮收尾前小概率打开一次搜索结果页。
+           只做「开页 → 滚动 → 停留 → 关页」，**不点任何结果链接**。
+           目的：让账号画像里偶尔出现真实的搜索结果页停留，而不是永远只有纯请求。
+           任何一步失败都只写一行日志 —— 掩护动作绝不能影响本轮收尾。 */
+        async doRealBrowse() {
+            if (!RoundPlan.realBrowseDue()) return false;
+            /* 必须「本轮真的搜过」：搜索份额掷到 0 的那些轮不该拿旧词去开页 */
+            if (RewardsAuto.queriesRound !== RoundPlan.roundNo()) {
+                Utils.log("👀", "真实浏览掷中，但本轮没跑搜索（份额为 0），跳过");
+                return false;
+            }
+            const set = RewardsAuto.usedQueries;
+            const pool = (set && typeof set.forEach === "function") ? Array.from(set) : [];
+            if (!pool.length) {
+                Utils.log("👀", "真实浏览掷中，但本轮没有可用搜索词，跳过");
+                return false;
+            }
+            const q = pool[Utils.randomRange(0, pool.length - 1)];
+            const host = RewardsAuto.state.host || "cn.bing.com";
+            const mkt = Utils.flag("Config.lock", true) ? "&mkt=zh-CN" : "";
+            const url = `https://${host}/search?q=${encodeURIComponent(q)}&form=QBLH${mkt}`;
+            let page = null;
+            try {
+                page = await CDP.browse(url);
+            } catch (e) {
+                Utils.log("🟡", `真实浏览开页失败：${e.message}`);
+                return false;
+            }
+            if (!page || !page.id) {
+                Utils.log("🟡", "真实浏览没开出标签页（CDP 未连接或浏览器通道被拒），本轮跳过");
+                return false;
+            }
+            const steps = Utils.randomRange(2, 4);
+            const dwell = Utils.randomRange(8, 20) * 1000;
+            const t0 = Date.now();
+            try {
+                for (let i = 0; i < steps; i++) {
+                    await Utils.delay(Utils.randomRange(1500, 4000));
+                    await CDP.evaluate("window.scrollBy(0," + Utils.randomRange(200, 700) + ")");
+                }
+                const left = dwell - (Date.now() - t0);
+                if (left > 500) await Utils.delay(Math.min(left, dwell));
+            } catch (e) {
+                Utils.log("🟡", `真实浏览过程中断（不影响本轮收尾）：${e.message}`);
+            } finally {
+                try { await CDP.closeOwned([page.id]); } catch (_) {}
+            }
+            const n = RoundPlan.markRealBrowse();
+            const spent = Math.max(1, Math.round((Date.now() - t0) / 1000));
+            Utils.log("👀", `真实浏览掩护：打开「${q}」的结果页，滚动 ${steps} 次、停留 ${spent} 秒后关闭（今天第 ${n} 次）`);
+            return true;
         },
 
         async doDailySet(roundDeadline) {
@@ -10637,6 +10751,12 @@ const __scBgKeepAlive = (function() {
                     }
                 } else {
                     Utils.log("⏭️", "Edge 浏览连签已在设置里关闭，本轮跳过（Tasks.edge=关闭）");
+                }
+                /* 真实浏览掩护（v1.3.4，默认关闭）：放在 CDP 收尾之前，
+                   这样它开的临时页会被紧接着的 closeOwned() 一起收掉，
+                   不会有一个搜索结果页挂到下一轮。 */
+                if (roundWorked) {
+                    try { await this.doRealBrowse(); } catch (_) {}
                 }
                 /* CDP 收尾（整轮唯一出口）：把本轮自己开的临时标签页全部关掉。
                    只有「活动卡全清 + 首页待领取也过」才封盘到今天结束；
@@ -12142,6 +12262,13 @@ const __scBgKeepAlive = (function() {
             const rdMax = Number(GM_getValue("Config.readRoundMax", 2));
             text += `分轮份额：搜索 每轮 2~${Number.isFinite(srMax) ? srMax : 4} 次、阅读 每轮 0~${Number.isFinite(rdMax) ? rdMax : 2} 篇（各自独立掷骰，掷到 0 = 本轮完全不碰）\n`
                 + `  （不再「一轮能塞多少塞多少」，30 次搜索被摊到 6~7 轮而不是 5 轮做完；${sHour} 点后一律做满）\n`;
+        }
+        {
+            const rbOn = Utils.flag("Config.realBrowse", false);
+            const rbRate = Number(GM_getValue("Config.realBrowseRate", 0.25));
+            const rbCap = Number(GM_getValue("Config.realBrowseMaxDay", 3));
+            text += `真实浏览掩护：${rbOn ? `开启（每轮 ${Math.round((Number.isFinite(rbRate) ? rbRate : 0.25) * 100)}% 掷中，今天已 ${RoundPlan.realBrowseUsed()}/${Number.isFinite(rbCap) ? rbCap : 3} 次）` : "关闭（搜索全程纯请求，不开页面）"}`
+                + `\n  （掷中后用 CDP 打开本轮某个搜索词的结果页，滚动 2~4 次、停留 8~20 秒再关；不点结果链接）\n`;
         }
         {
             const oSlots = RoundPlan.oneshotSlots();
