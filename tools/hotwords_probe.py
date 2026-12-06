@@ -54,7 +54,7 @@ except Exception:
     pass
 
 # 预演脚本自己的版本：和 zy.py 独立发版，头部会打印，方便确认面板里的文件换没换
-PROBE_VERSION = "1.0.19"
+PROBE_VERSION = "1.0.20"
 
 # 默认对比这两个：--compare 不带值就用它。
 # chat 是"改写 + 排版"型，出词快、便宜；flash 会先思考，能不能出词看服务商让不让关思考。
@@ -413,16 +413,17 @@ def diagnose(zy):
         print(f"  {_label:<14} 跳过（{_why}）")
     else:
         _t0 = time.time()
-        _w, _err, _by = ds_search_words(zy)
+        _w, _err, _by, _m = ds_search_words(zy)
         _dt = time.time() - _t0
         if _w:
             _seg = " / ".join(f"{_day_label(k)} {v}" for k, v in sorted(_by.items()))
             # 不进 alive：那行「可用源」说的是 zy.py 真正会用的榜单源，
             # 这个补充源只在预演里加词，混进去会让人以为容器也用它。
             print(f"  {_label:<14} OK   {_dt:>4.1f}s  解析出 {len(_w):>3} 条  [{_seg}]"
-                  "  ← 仅预演补充")
+                  f"  接口回 {_m['raw']} / 挡旧 {_m['old']}  ← 仅预演补充")
         else:
-            print(f"  {_label:<14} ✗    {_dt:>4.1f}s  {_err}")
+            print(f"  {_label:<14} ✗    {_dt:>4.1f}s  {_err}"
+                  f"（接口回 {_m['raw']} / 挡旧 {_m['old']}）")
 
     if has_ai_key(zy):
         try:
@@ -512,10 +513,18 @@ def ds_search_words(zy):
       ① 请求带 after:<今天-DAYS>，服务端粗筛，也顺手把更早的旧文挡在计费之外；
       ② 拿到结果用每条自带的 date 分组成「今天/昨天/前天」，按 60/30/10 配额挑，
          配额没用完就按日期顺序往下补 —— 尽量今天，不足才往回补。
-    返回 (标题列表, 错误串, {几天前: 选中几条})。"""
+    返回 (标题列表, 错误串, {几天前: 选中几条}, 诊断计数)。
+
+    诊断计数（meta）专为「到底是服务端回得少、还是我们自己筛掉的」而加：
+      raw    = 接口真正回了多少条（有标题的才算）
+      old    = 被 3 天窗口挡掉的旧文
+      nodate = 没有 date 字段的（低分的已被丢，不重复计入 old）
+      inwin  = 过了时间筛、进了候选池的
+    raw 就等于 9 而 inwin 也是 9 → 服务端召回本身少；raw 大而 inwin 小 → after: 没挡住旧文。"""
+    _empty_meta = {"raw": 0, "old": 0, "nodate": 0, "inwin": 0}
     ep, key = ds_search_ep(zy)
     if not key:
-        return [], "未配 DeepSeek key", {}
+        return [], "未配 DeepSeek key", {}, _empty_meta
     since = (datetime.now() - timedelta(days=DS_SEARCH_DAYS)).strftime("%Y-%m-%d")
     body = json.dumps({
         "query": f"{DS_SEARCH_QUERY} after:{since}"[:128],
@@ -530,14 +539,15 @@ def ds_search_words(zy):
         with urllib.request.urlopen(req, timeout=DS_SEARCH_TIMEOUT) as r:
             data = json.loads(r.read().decode("utf-8", "ignore"))
     except urllib.error.HTTPError as e:
-        return [], f"HTTP {e.code}", {}
+        return [], f"HTTP {e.code}", {}, _empty_meta
     except Exception as e:
-        return [], type(e).__name__, {}
+        return [], type(e).__name__, {}, _empty_meta
 
     results = data.get("results") if isinstance(data, dict) else None
     if not isinstance(results, list) or not results:
-        return [], "empty", {}
+        return [], "empty", {}, _empty_meta
 
+    meta = {"raw": 0, "old": 0, "nodate": 0, "inwin": 0}
     groups = {}                          # {几天前: [(分数, 权威度, 标题)]}
     for it in results:
         if not isinstance(it, dict):
@@ -545,6 +555,7 @@ def ds_search_words(zy):
         title = str(it.get("title") or "").strip()
         if not title:
             continue
+        meta["raw"] += 1
         off = _ds_date_offset(it.get("date"))
         try:
             score = float(it.get("rerank_score") or 0)
@@ -555,15 +566,18 @@ def ds_search_words(zy):
         except Exception:
             auth = 0.0
         if off is None:
+            meta["nodate"] += 1
             # 没日期的：只有官方口径「≥1.5 为优质」里的高分才收，且排在所有日期组之后
             if score < 2.0:
                 continue
             off = 999
         if off < 0 or (off != 999 and off >= DS_SEARCH_DAYS):
+            meta["old"] += 1
             continue                     # after: 的边界可能带回更早的，按天再筛一次
+        meta["inwin"] += 1
         groups.setdefault(off, []).append((score, auth, title))
 
-    picked, by_day, seen = [], {}, set()
+    picked, by_day, seen = [], {}, set()      # picked 里存 (几天前, 标题)，最后按日期重排
 
     def take(off, cap):
         """从这一组按「分数降序、权威度降序」取到 cap 条**新增**为止。
@@ -580,7 +594,7 @@ def ds_search_words(zy):
             if not k or k in seen:
                 continue
             seen.add(k)
-            picked.append(t)
+            picked.append((off, t))
             added += 1
             by_day[off] = by_day.get(off, 0) + 1
 
@@ -591,7 +605,21 @@ def ds_search_words(zy):
             if len(picked) >= DS_SEARCH_KEEP:
                 break
             take(off, DS_SEARCH_KEEP - len(picked))
-    return picked, "" if picked else "empty", by_day
+    # 补位的词是半路 append 的，会把「今天」挤到最后；统一按日期重排（无日期永远垫底），
+    # 这样打印和并进池子的顺序都是「今天 → 昨天 → 前天」。
+    picked.sort(key=lambda x: 10 ** 6 if x[0] == 999 else x[0])
+    return [t for _o, t in picked], "" if picked else "empty", by_day, meta
+
+
+def _print_ds_words(words):
+    """把实际取到的词连字数一起打出来 —— 判断「是不是长文章标题」就看这个。"""
+    for w in words[:12]:
+        t = " ".join(str(w).split())          # 标题里的换行/多空格压成单空格
+        if len(t) > 34:
+            t = t[:34] + "…"
+        print(f"     ↳ [{len(w):>2}字] {t}")
+    if len(words) > 12:
+        print(f"     ↳ …还有 {len(words) - 12} 条没打")
 
 
 def merge_ds_words(zy, pool):
@@ -603,10 +631,14 @@ def merge_ds_words(zy, pool):
         print(f"🔎 DeepSeek 搜索：跳过（{why}）")
         return pool
     t0 = time.time()
-    words, err, by_day = ds_search_words(zy)
+    words, err, by_day, meta = ds_search_words(zy)
     dt = time.time() - t0
+    since = (datetime.now() - timedelta(days=DS_SEARCH_DAYS)).strftime("%Y-%m-%d")
     if not words:
-        print(f"🔎 DeepSeek 搜索：没取到（{err}，{dt:.1f}s，无结果不计费）")
+        extra = ""
+        if meta.get("raw"):
+            extra = (f"（接口回 {meta['raw']} 条，挡旧 {meta['old']} / 无日期 {meta['nodate']}）")
+        print(f"🔎 DeepSeek 搜索：没取到{extra}（{err}，{dt:.1f}s，无结果不计费）")
         return pool
     seen = {_CLEAN_PAT.sub("", w)[:6] for w in pool}
     fresh = []
@@ -615,11 +647,13 @@ def merge_ds_words(zy, pool):
         if k and k not in seen:
             seen.add(k)
             fresh.append(w)
-    since = (datetime.now() - timedelta(days=DS_SEARCH_DAYS)).strftime("%Y-%m-%d")
     parts = [f"{_day_label(off)} {n}" for off, n in sorted(by_day.items())]
-    print(f"🔎 DeepSeek 搜索：取回 {len(words)} 条（{' / '.join(parts)}），"
-          f"去重后新增 {len(fresh)} 条，{dt:.1f}s"
+    print(f"🔎 DeepSeek 搜索：接口回 {meta['raw']} 条 → 3 天内 {meta['inwin']} 条"
+          f"（{' / '.join(parts)}）→ 去重后新增 {len(fresh)} 条，{dt:.1f}s"
           f"（查询「{DS_SEARCH_QUERY} after:{since}」，count={DS_SEARCH_COUNT}）")
+    print(f"     挡旧文 {meta['old']} 条 · 无日期 {meta['nodate']} 条"
+          f" · 配额上限 {DS_SEARCH_KEEP}")
+    _print_ds_words(words)
     return pool + fresh
 
 
