@@ -124,6 +124,9 @@
  可选 SC_STUCK_READS           连续多少轮「进度读数完全一样」就判定停滞并关浏览器（默认 3，0=不启用）。
                                 读数取自脚本每轮的汇总日志（达标 x/y、阅读 a/b、PC a/b、总积分 N），
                                 一轮一条，所以 3 轮 ≈ 1 小时没动。
+                                「本轮阅读/搜索份额掷到 0」的空转轮不计入（脚本按设计就没碰那项，
+                                读数不动是必然的），计数会清零重来；否则「PC 已满、阅读每轮 1/3 概率掷 0」
+                                这种正常状态会被误判成停滞、把还在干活的浏览器关掉。
                                 到线时会先在日志里打一遍「📋 任务运行情况」（每个账号跑到哪一步、
                                 最后日志多久前、连续几轮没变），再关该账号的浏览器。
                                 治「日志一直在刷、但一点进展都没有」的账号 —— 按静默时长永远等不到它。
@@ -192,7 +195,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.21"
+__version__ = "1.2.22"
 
 import os
 import re
@@ -2437,6 +2440,12 @@ _RE_GAIN = re.compile(r"今日获取\s*\+\s*(\d+)")
 _RE_LEFT = re.compile(r"还差\s*(\d+)\s*项")
 
 _PROGRESS = {}   # name -> {"sig": tuple, "same": int, "at": ts, "text": str}
+# 空转轮标记：本轮「份额掷到 0」就记一笔，等这轮的汇总行到了把停滞计数清零。
+# 脚本 v1.3.2 起每轮份额是随机掷的、允许 0（searchShare()/readShare()），
+# 掷到 0 的那一轮脚本自己就不碰这项 —— 读数当然不动，那是「没机会变」，不是「卡住」。
+# 不认这个标记，就会把「PC 已满 + 阅读份额掷 0」的正常空转轮当成停滞关掉浏览器。
+_IDLE = {}       # name -> True（只在本轮内有效，汇总行或新一轮开始时清掉）
+_RE_IDLE = re.compile(r"本轮(阅读|搜索)份额掷到 0")
 
 # 汇总行里「只能等时间/服务端、脚本自己推不动」的缺口项。
 # 实测：账号全部实质任务达标后只剩 Edge 连签待服务端确认（达标 5/6、Edge 0/30），
@@ -2518,16 +2527,31 @@ def _note_progress(name, line):
             return
         ent = _PROGRESS.get(name) or {}
         same = int(ent.get("same") or 0)
+        prev_same = same
+        idle = bool(_IDLE.pop(name, False))
+        idle_used = False
+        sig_next = parsed["sig"]
         if parsed["waiting"]:
             # 缺口只剩「等时间/等服务端确认」的项（Edge 连签 / 月度按天解锁）：
             # 读数不变是正常的，不是卡住。清零计数，绝不判停滞、不关浏览器。
             # 否则会把全部实质任务已达标、只差 Edge 确认的账号误伤（11-24 joe/marvin-1）。
             same = 0
+        elif idle:
+            # 本轮份额掷到 0：脚本按设计就没碰这项，读数不动是必然的，不能当停滞证据。
+            # 计数清零，并把 sig 置空 —— 让下一轮按「第一次见」重新数，
+            # 空转轮自己也不占一个计数位（否则它只是把 3 轮变成 4 轮，等于没豁免）。
+            same = 0
+            sig_next = None
+            idle_used = True
         else:
             same = same + 1 if ent.get("sig") == parsed["sig"] else 0
-        _PROGRESS[name] = {"sig": parsed["sig"], "same": same,
+        _PROGRESS[name] = {"sig": sig_next, "same": same,
                            "at": now, "text": parsed["text"]}
         text = parsed["text"]
+    if idle_used and prev_same:
+        # 只在「确实把计数降下来」时提一句，免得每个空转轮都刷一行
+        logger.info(f"🌙 账号 {name} 本轮份额掷到 0（空转轮），停滞计数 {prev_same} → 0："
+                    f"这项脚本按设计就没碰，不算没进展")
     rounds = same + 1          # 含当前这一轮：连续 rounds 轮读数相同
 
     if rounds <= 1:
@@ -2681,9 +2705,14 @@ def _sc_reader(name, port):
                                             if "本轮进入执行流程" in line:
                                                 with _NORUN_LOCK:
                                                     _ROUND_BUSY[name] = time.time()
+                                                    _IDLE.pop(name, None)   # 新一轮：清上一轮的残留标记
                                             elif "本轮结束" in line or "本轮已释放" in line:
                                                 with _NORUN_LOCK:
                                                     _ROUND_BUSY[name] = 0
+                                            elif _RE_IDLE.search(line):
+                                                # 本轮某项份额掷到 0：这轮的汇总行到了要给停滞计数清零
+                                                with _NORUN_LOCK:
+                                                    _IDLE[name] = True
                                         except Exception:
                                             pass
                                         if line.startswith("[QLREPORT-"):
