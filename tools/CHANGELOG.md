@@ -15,6 +15,50 @@
 
 ---
 
+## v1.3.12 · 2026-12-07（脚本本体：彻底移除旧 PC 签入接口，净 -76 行）
+
+> `microsoft-rewards.user.js` 1.3.11 → **1.3.12**（12455 行 / `1ccd9026`，LF 换行，远端 raw 与本地同指纹）。
+
+### 改了什么
+
+删掉不再被受理的旧 PC 签入通道，连带它专用的两个方法：
+
+| 删除项 | 说明 |
+|---|---|
+| `API.signPC()` | `POST rewards.bing.com/api/reportactivity`，`id=Gamification_DailyCheckIn`，恒回 401 |
+| `API.reportActivity()` | 只被 `signPC` 调用 |
+| `API.getRequestVerificationToken()` | 也只被 `reportActivity` 调用（从 rewards 页面抓 `__RequestVerificationToken`） |
+| `doSign` 里的补发分支（15 行） | 含 `randomDelay(3000,8000)`、`if (appPoint < 0) pcPoint = await API.signPC()`、`💻 PC 签入：跳过…` 那行，压成 4 行注释 |
+| `state.pc401` 及其唯一读取点 | 阅读任务里 3 行。该标记只由 `signPC` 置 true，删了就永远不会真，留着是死代码 |
+
+净 -76 行。签入现在只有一条路：`API.signApp()` → `dapi/me/activities`（`type: 103`）。
+
+### 为什么可以整段删（而不是留兜底）
+
+1.3.11 留了「应用通道没分就补发一次」的分支，前提是假设接口以后可能恢复。本轮核实把这个前提否掉了：
+
+`rewards.bing.com/api/reportactivity` **这个端点本身没下线** —— `claimCardWeb()` 的最后兜底至今仍在用它领活动卡（同一 URL、同一套 headers，只是 `id` 换成 `card.offerId`），日志里 `🟢 网页通道领取成功` 就是它的成绩。真正被下线的只是 `Gamification_DailyCheckIn` 这一个 activity id：签到已迁到 DAPI `type=103`，旧端点不再受理它。
+
+所以「接口恢复后补发」是伪需求：`appPoint < 0` 时补发那一发，最好的结果也是 401；最坏是在 App 通道偶发抖动时多打一行看着像故障的日志。删掉不损失任何可得的分。
+
+### 怎么验证
+
+重启后（校准装到 1.3.12）：
+
+- 正常日：`📱 App签入静默成功 +5积分` → `🔵 签入任务完成！总积分 +5`，**两行结束**；不再出现 `💻 PC 签入…` / `PC签入失败: HTTP 401`。
+- 当天已签过：`📱 App签入已确认，无新增积分` → `🔵 签入任务完成！总积分 +0`。
+- App 通道真失败：`🔴 App签入失败: …` → `🟡 签入失败，稍后重试`（`signTimes` 累加，最多 3 次）。
+- `🟡 PC 会话不可用（只影响 PC 通道任务）` 也不会再出现 —— 它依赖 `state.pc401`。
+
+打桩过了三个分支，并在桩里把 `signPC` 换成「一被调用就抛错」：没抛，说明没有任何残留调用点。
+
+### 影响文件
+
+- `microsoft-rewards.user.js` 1.3.11 → 1.3.12（12455 行 / `1ccd9026`，纯 LF）
+- `README.md` 版本表（`tools/version_sync.py --write` 自动生成）
+
+---
+
 ## v1.3.11 · 2026-12-07（脚本本体：两条常年 401 的话术与省流，功能一分没丢）
 
 > `microsoft-rewards.user.js` 1.3.10 → **1.3.11**（12531 行 / `fdbb3f34`，LF 换行，远端 raw 应与本地同指纹）。

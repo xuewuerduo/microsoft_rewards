@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.11
+// @version      1.3.12
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -3908,42 +3908,6 @@ const __scBgKeepAlive = (function() {
             return -1;
         },
 
-        async getRequestVerificationToken(pageUrl = "https://rewards.bing.com/") {
-            try {
-                const html = await Utils.xhr({
-                    url: pageUrl,
-                    headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/" },
-                });
-                const tokenMatch = html.match(/name=["']__RequestVerificationToken["'][^>]*value=["']([^"']+)["']/i)
-                    || html.match(/RequestVerificationToken.*?value=["']([^"']+)["']/i)
-                    || html.match(/"verificationToken"\s*:\s*"([^"]+)"/i)
-                    || html.match(/"__RequestVerificationToken"\s*:\s*"([^"]+)"/i);
-                return tokenMatch ? tokenMatch[1].replace(/&amp;/g, "&") : "";
-            } catch (e) {
-                Utils.log("🟡", `活动Token获取失败: ${e.message}`);
-                return "";
-            }
-        },
-
-        async reportActivity(offerId, hash, referer = "https://rewards.bing.com/") {
-            const token = await this.getRequestVerificationToken(referer);
-            const params = new URLSearchParams({ id: offerId, hash: hash || "1", activityAmount: "1" });
-            if (token) params.set("__RequestVerificationToken", token);
-            const headers = {
-                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "user-agent": RewardsAuto.ua.pc,
-                "referer": referer,
-                "origin": "https://rewards.bing.com",
-                "x-requested-with": "XMLHttpRequest"
-            };
-            if (token) headers["RequestVerificationToken"] = token;
-            return await Utils.xhr({
-                method: "POST",
-                url: "https://rewards.bing.com/api/reportactivity?X-Requested-With=XMLHttpRequest",
-                headers, data: params.toString()
-            });
-        },
-
         async reportDailyActivity(searchUrl) {
             const rawUrl = String(searchUrl || "").trim();
             if (!rawUrl) return false;
@@ -3970,32 +3934,6 @@ const __scBgKeepAlive = (function() {
             Utils.log("🖱️", `CDP 已真实打开奖励搜索页（点击搜索框=${r.clicked ? "是" : "否"}`
                 + `${r.reported ? "，已调用 sj_rra" : ""}）`);
             return true;
-        },
-
-
-        /* 旧版 PC 签入：POST rewards.bing.com/api/reportactivity。
-           该接口自 2026-11 起对已登录账号也常年回 401（微软侧下线），
-           而「每日签入」这一分现在由应用通道（DAPI type=103）记账，
-           所以 doSign 正常情况下不会再走到这里；只有应用通道没拿到分才补发一次。
-           万一真是接口下线，别把它写成「失败」——它本来就没分可拿。 */
-        async signPC() {
-            try {
-                const res = await this.reportActivity("Gamification_DailyCheckIn", "1", "https://rewards.bing.com/");
-                if (Utils.isJSON(res)) {
-                    const data = JSON.parse(res);
-                    return Number(data.points || data.response?.activity?.p || 0);
-                }
-            } catch (e) {
-                if (/\b(401|403)\b/.test(String(e.message))) {
-                    RewardsAuto.state.pc401 = true;
-                    /* 一天最多一行：这是接口下线，不是需要追着修的错误。 */
-                    Utils.logSilenced("💻", "PC 签入接口已下线（HTTP 401）：签到分由应用通道记账，这一项无需处理",
-                        "pcSignRetired", 24 * 60 * 60 * 1000);
-                } else {
-                    Utils.log("🟡", `PC签入失败: ${e.message}`);
-                }
-            }
-            return -1;
         },
 
         async appActivity(type, offerid) {
@@ -9537,21 +9475,10 @@ const __scBgKeepAlive = (function() {
                     GM_log("📱 App签入已确认，无新增积分");
                 }
             }
-            await Utils.randomDelay(3000, 8000);
-            /* 应用通道已经把「每日签入」这一分记上之后，旧 PC 接口那一发只剩 401。
-               正常日子里直接省掉：少一个必然失败的请求，也少一行看着像故障的日志。
-               只有应用通道没拿到分（appPoint < 0）才去补这一发。 */
-            let pcPoint = -1;
-            if (appPoint < 0) {
-                pcPoint = await API.signPC();
-            } else {
-                Utils.log("💻", "PC 签入：跳过（签到已由应用通道记账）");
-            }
-            if (pcPoint >= 0) {
-                signOk = true;
-                Utils.log("💻", `PC签入成功！+${pcPoint}积分`);
-                totalPoint += pcPoint;
-            }
+            /* 每日签入只走应用通道（DAPI type=103，见 signApp）。
+               旧 PC 通道 rewards.bing.com/api/reportactivity 已不再受理
+               Gamification_DailyCheckIn（恒回 401），v1.3.12 起整段移除：
+               不发、不补发、也不在日志里留提示。 */
             if (signOk) {
                 this.signPoint = totalPoint;
                 this.signDate = RewardsAuto.state.dateNowNum;
@@ -10752,9 +10679,6 @@ const __scBgKeepAlive = (function() {
                 const independentTasks = [
                     { name: "阅读", run: async () => {
                         if (!isTokenOK) return;
-                        if (RewardsAuto.state.pc401) {
-                            Utils.log("🟡", "PC 会话不可用（只影响 PC 通道任务），阅读改用 App 通道继续执行");
-                        }
                         await withRetry(() => this.doRead(roundDeadline), "阅读");
                         await Utils.randomDelay();
                     } },
