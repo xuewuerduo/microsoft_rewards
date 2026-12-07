@@ -195,7 +195,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.24"
+__version__ = "1.2.25"
 
 import os
 import re
@@ -1577,45 +1577,35 @@ def _ai_diag_brief(diag):
 
 
 def _distribute_chains(chains, n_accounts, per):
-    """按「整组」分给每个账号：组不会被拆开（拆了联动就断了）。
-    多账号时每号只取 70%~95% 的组，让集合天然不同（否则池子刚好够 per 条时，
-    每个号都会把全部组拿走，词表一模一样）。"""
+    """按「整组」分给每个账号，**同一条链只会发给一个号**（多账号绝不重复）。
+
+    为什么必须是硬约束：链是这个号「先搜 A，再搜 A 的追问」的一串连续行为。两个号拿到
+    同一条链，等于同一天做了从头到尾一模一样的搜索——比词表部分重叠显眼得多。
+    以前的写法是每个号各自 random 抽，只在「整张词表完全相同」时才重抽，所以链撞车是常态。
+
+    分法：所有链一次性打乱，逐条发给「当前拿得最少、且还放得下」的号。
+      · 每条链只发一次 → 任意两个号的链集合不相交；
+      · 谁少给谁 → 池子不够时也是均分，不会出现某个号一条链都分不到；
+      · 放不下就跳过，别硬塞（超了要给「每号正好 per 条」的收口补了又裁）。
+
+    链总词数不足 n_accounts×per 时，各号链少一些，缺口由热搜**单条**词补；
+    这条兜底路径补的是单条词、不是链，所以「链不重复」在任何情况下都成立。
+    """
     if not chains:
         return [{"chains": [], "words": []} for _ in range(n_accounts)]
-    total = sum(len(c) for c in chains)
-    out, seen_sets = [], []
-    for _ in range(n_accounts):
-        picked, words = [], []
-        for _try in range(10):
-            pool = chains[:]
-            random.shuffle(pool)
-            if n_accounts == 1:
-                target = per
-            elif total <= per * 1.15:
-                # 词池只够装一轮：每号按 72%~90% 取，靠「取多少」天然拉开差异。
-                # （若每号都按 per 贪心填满，池子刚好够时两号都会拿光整池，词表一模一样）
-                target = max(per // 2, int(total * random.uniform(0.72, 0.90)))
-            else:
-                target = per
-            picked, words, n, used = [], [], 0, set()
-            for ch in pool:
-                if n >= target and picked:
-                    break
-                if any(w in used for w in ch):      # 补位时别把同一个词带进来
-                    continue
-                # 整组放不下就跳过，别硬塞：多出来的 1~2 条会让后面的「每号正好 per 条」
-                # 收口变成先补再裁，白折腾。第一组例外（否则链数不够时会空手）。
-                if picked and n + len(ch) > target:
-                    continue
-                picked.append(list(ch))
-                words.extend(ch)
-                used.update(ch)
-                n += len(ch)
-            if not any(set(words) == s for s in seen_sets):
-                break
-        seen_sets.append(set(words))
-        out.append({"chains": picked, "words": words})
-    return out
+    picked = [[] for _ in range(n_accounts)]
+    counts = [0] * n_accounts
+    bag = list(range(len(chains)))
+    random.shuffle(bag)
+    for idx in bag:
+        ch = chains[idx]
+        cands = [i for i in range(n_accounts) if counts[i] + len(ch) <= per]
+        if not cands:                     # 谁都放不下了 → 这条链本轮不用（不塞）
+            continue
+        i = min(cands, key=lambda k: (counts[k], random.random()))   # 少的先拿，同分随机
+        picked[i].append(list(ch))
+        counts[i] += len(ch)
+    return [{"chains": p, "words": [w for c in p for w in c]} for p in picked]
 
 
 def _distribute(words, n_accounts, per):
