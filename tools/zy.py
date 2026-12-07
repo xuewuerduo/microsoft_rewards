@@ -195,7 +195,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.22"
+__version__ = "1.2.23"
 
 import os
 import re
@@ -694,7 +694,7 @@ AI_BASE_URL = str(_ai_get(_AI_CONF, "base_url", "AI_BASE_URL", "https://api.deep
 AI_MODEL = str(_ai_get(_AI_CONF, "model", "AI_MODEL", "deepseek-chat")).strip()
 AI_TIMEOUT = _ai_get(_AI_CONF, "timeout", "AI_TIMEOUT", "60", int, lo=10)   # 生成上百条要十几秒，别设太短
 AI_TEMPERATURE = _ai_get(_AI_CONF, "temperature", "AI_TEMPERATURE", "0.95", float, lo=0.0, hi=2.0)
-AI_WORDS_PER_ACCOUNT = _ai_get(_AI_CONF, "words_per_account", "AI_WORDS_PER_ACCOUNT", "60", int, lo=20, hi=200)
+AI_WORDS_PER_ACCOUNT = _ai_get(_AI_CONF, "words_per_account", "AI_WORDS_PER_ACCOUNT", "100", int, lo=20, hi=200)
 # 单次输出上限。推理模型（deepseek-flash 这类）会先写一大段 thinking，
 # 预算给少了正文一个字都写不出来（实测 1638 token 全花在思考上，正文 0 字）。
 AI_MAX_TOKENS = _ai_get(_AI_CONF, "max_tokens", "AI_MAX_TOKENS", "4000", int, lo=200)
@@ -705,10 +705,13 @@ AI_RETRY_TOKENS = _ai_get(_AI_CONF, "retry_tokens", "AI_RETRY_TOKENS", "8192", i
 AI_THINKING = str(_ai_get(_AI_CONF, "thinking", "AI_THINKING", "auto")).strip().lower()
 if AI_THINKING not in ("auto", "off", "on"):
     AI_THINKING = "auto"
-# 喂给 AI 的素材条数。默认 90：够覆盖当天热点，prompt 又不至于太长
-# （长尾垃圾多了会把模型带偏，实测 90 条比全量更稳）。想「不筛选全塞」就调到 180/320，
-# 池子本身就是全平台原始标题，只剔过下载站用语、长数字型号和超 32 字的长句。
-AI_FEED_N = _ai_get(_AI_CONF, "feed_n", "AI_FEED_N", "90", int, lo=20, hi=320)
+# 喂给 AI 的素材条数。默认 120：够覆盖当天各平台热点，prompt 又不至于太长。
+# 原来 90 条是「按池子顺序切一刀」——池子打散后小平台（掘金/IT之家这类只有几行）经常
+# 整块漏掉，AI 出的词就偏成影视八卦。v1.2.23 起这 N 条由 _stratified_sample() 按平台
+# 分层抽：每个平台先保自己的热榜头条，再按平台轮转补齐，小平台不会整块丢。
+# 想「不筛选全塞」就调到 320（= 池子上限），池子本身就是全平台原始标题，
+# 只剔过下载站用语、长数字型号和超 32 字的长句。
+AI_FEED_N = _ai_get(_AI_CONF, "feed_n", "AI_FEED_N", "120", int, lo=20, hi=320)
 
 
 def _ai_provider_list(conf):
@@ -1107,6 +1110,12 @@ def _err_brief(errs, skipped):
     return detail + (f"、跳过×{skipped}" if skipped else "")
 
 
+# 池里每个词来自哪个平台、在该平台热榜里排第几：{词: (平台名, 序号)}。
+# 池子出门前会被 random.shuffle 打散，光看列表已经分不出平台了，
+# 分层抽样（_stratified_sample）只能靠这张表还原「谁家的第几条」。
+_POOL_PLAT = {}
+
+
 def _fetch_hot_pool():
     """抓各平台热榜 → 去标点 → 剔站点用语 → 按前 6 字去重（同话题多标题只留一条）。
     只用标准库 urllib（不依赖 requests，容器/本机都能跑）；全挂返回 ([], [])，不抛错。
@@ -1121,6 +1130,7 @@ def _fetch_hot_pool():
     deadline = time.time() + HOTBOARD_DEADLINE
     tagged, used, failed, covered = [], [], [], set()
     clean_n = 0
+    _POOL_PLAT.clear()          # 每次重建池子都从零开始记，别混进上一次的平台归属
 
     for idx, src in enumerate(HOTBOARD_SOURCES):
         if src.get("single"):
@@ -1151,8 +1161,10 @@ def _fetch_hot_pool():
             used.append(f"{src['name']} {unit} {n} 条")
             for pname, words in got.items():
                 covered.add(pname)
-                tagged.extend((w, pname in HOTBOARD_CLEAN_PLATFORMS) for w in words)
-            clean_n = sum(1 for _w, c in tagged if c)
+                # 第三个字段就是平台名，留着给分层抽样用（这里已经知道每条的出处，
+                # 出了这个循环就只剩一个打过散的扁平列表）。
+                tagged.extend((w, pname in HOTBOARD_CLEAN_PLATFORMS, pname) for w in words)
+            clean_n = sum(1 for t in tagged if t[1])
         else:
             failed.append(f"{src['name']} 失效（{_err_brief(errs, skipped)}）")
             logger.info(f"   ↳ {src['name']} 没拿到词（{_err_brief(errs, skipped)}），换下一个源")
@@ -1167,7 +1179,8 @@ def _fetch_hot_pool():
             break
 
     pool, clean, seen, pref = [], [], set(), set()
-    for w, is_clean in tagged:
+    rank = {}                   # {平台名: 已记账条数}，用来记「这条在该平台热榜排第几」
+    for w, is_clean, plat in tagged:
         if not _material_ok(w) or (is_clean and not _word_ok(w)):
             continue
         if w in seen:
@@ -1177,6 +1190,9 @@ def _fetch_hot_pool():
             continue
         seen.add(w)
         pref.add(key)
+        order = rank.get(plat, 0) + 1
+        rank[plat] = order
+        _POOL_PLAT[w] = (plat, order)    # 分层抽样靠它，shuffle 之后也认得出来
         pool.append(w)
         if is_clean:
             clean.append(w)
@@ -1348,10 +1364,14 @@ def _ai_one_provider(prov, prompt, want):
     if _THINK_OFF_OK.get(base_url) is False:      # 之前吃过 400：这次别带了
         want_off = False
 
-    # 中文输出留足预算：48 条词约 20 行 × 25~30 字。
+    # 中文输出留足预算：100 条词约是每行 2~3 条、25~30 字一行，want×26 够用。
     # 关不掉思考的推理模型直接按 retry_tokens 起步——先给 4000 撞一次墙再重试，
     # 等于白等一整轮（一次思考十几秒）。
     first_max = max(AI_MAX_TOKENS, want * 26)
+    # 但 want 是随账号数涨的（2 号 × 100 条/号 → want 128 → 3.3k token 还行；
+    # 账号再多，want×26 会顶破服务商的单次输出上限——DeepSeek 是 8192，超了直接 400，
+    # 一次都出不来）。顶到 retry_tokens 就够：差的那部分由热搜池补齐，比整轮失败强。
+    first_max = min(first_max, max(AI_MAX_TOKENS, AI_RETRY_TOKENS))
     if _is_reasoning_model(model) and not want_off:
         first_max = max(first_max, AI_RETRY_TOKENS)
     text, think, choice, data = call(first_max, think_off=want_off)
@@ -1360,8 +1380,10 @@ def _ai_one_provider(prov, prompt, want):
     first_finish = choice.get("finish_reason")
     retried, used_max, used_off = False, first_max, want_off
 
-    # 没出词 / 被截断 → 放大预算 + 强行关思考，再来一次
-    if sum(len(c) for c in chains) < want and (first_finish == "length" or not text):
+    # 没出词 / 被截断 → 放大预算 + 强行关思考，再来一次。
+    # 预算已经在天花板、思考本来就没开，再发一遍还是同一个上限，纯白等，跳过。
+    can_gain = first_max < AI_RETRY_TOKENS or not want_off
+    if can_gain and sum(len(c) for c in chains) < want and (first_finish == "length" or not text):
         retried = True
         used_max = max(first_max, AI_RETRY_TOKENS)
         used_off = True
@@ -1400,13 +1422,63 @@ def _ai_one_provider(prov, prompt, want):
     return chains, usage, info
 
 
+def _stratified_sample(pool, n):
+    """从池子里挑 n 条当 AI 素材：按平台分层，每个平台先保热榜头条，再按平台轮转补齐。
+
+    为什么不能直接 pool[:n]：
+      pool 出门前 random.shuffle 过，前缀在「条数」上是随机的，但小平台一共就三五条，
+      随机前缀经常整块漏掉（掘金/IT之家/少数派这类技术源一丢，AI 只看得见影视八卦，
+      出的词也就跟着偏）。反过来全量塞（n=320）又长、又让长尾标题把模型带偏。
+
+    现在的取法：
+      1) 每个平台按热榜顺序取第 1 条（＝当天各家头条，必留）
+      2) 还有额度就第 2 条、第 3 条…… 平台轮转，先用完的小平台退出，大平台继续供词
+      3) 抽完打散顺序 —— AI 看到的是混排标题，不会按平台成片出现
+
+    没有平台信息的池子（历史缓存、内置词池）退化成随机抽样，行为和以前一致。
+    """
+    if n <= 0 or not pool:
+        return []
+    if len(pool) <= n:
+        out = list(pool)
+        random.shuffle(out)
+        return out
+
+    buckets = {}
+    for w in pool:
+        plat, order = _POOL_PLAT.get(w, ("", 0))
+        buckets.setdefault(plat, []).append((order or 10 ** 6, w))
+    if len(buckets) <= 1:                    # 认不出平台 → 随机抽，别假装分层
+        return random.sample(pool, n)
+
+    for plat in buckets:                     # 每个平台内部按热榜顺序排（越前越热）
+        buckets[plat].sort(key=lambda x: x[0])
+
+    out, depth, keys = [], 0, list(buckets)
+    while len(out) < n:
+        picked_this_round = False
+        for plat in keys:
+            if depth >= len(buckets[plat]):
+                continue
+            out.append(buckets[plat][depth][1])
+            picked_this_round = True
+            if len(out) >= n:
+                break
+        if not picked_this_round:            # 所有平台都掏空了（池子比 n 小）
+            break
+        depth += 1
+    random.shuffle(out)
+    return out
+
+
 def _ai_hotwords(pool, want, diag=None, need=0):
     """按 AI_CONFIG.models 的顺序逐条试，谁先出够词就用谁；都不够就用词最多的那份。
 
     返回 (chains, usage)：chains 是 [[词,词,...], ...]，每组 2–3 条，组内顺序有意义
     （第 1 条主题、后两条追问），脚本靠它做「联动搜索」。失败由调用方兜底。
 
-    need：真正需要的条数（= 每号 AI 配额）。到了就停，不浪费后面模型的额度；没给就按 want 算。
+    need：够了就停的门槛——拿到这么多就不问后面的模型了（省额度）。
+    不给就按 want 算；给了就是本次真正要凑的量（多账号时 = 两个号合计的八折）。
 
     推理模型（deepseek-flash 这类）会把预算全花在 thinking 上，正文一个字没写就撞上限。
     **reasoning_content 里的内容是思考过程，绝不能当词表用**——里面是「额外4条短；中总28」
@@ -1414,7 +1486,8 @@ def _ai_hotwords(pool, want, diag=None, need=0):
     ② 关不掉就一次给足预算（直接按 retry_tokens 起步，别先撞墙再重试）。
     """
     provs = _ai_providers()
-    sample = pool[:AI_FEED_N]   # 只喂前 N 条：省 token，也避免长尾垃圾把模型带偏
+    # 分层抽：每个平台的头条必进，小平台不会因为「排在池子后半段」就整块消失。
+    sample = _stratified_sample(pool, AI_FEED_N)
     titles = "\n".join(f"{i}. {w}" for i, w in enumerate(sample, 1))
     prompt = _AI_PROMPT.format(want=want, titles=titles)
     goal = need if need > 0 else want
@@ -1657,11 +1730,17 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     elif not pool:
         meta["error"] = "热搜池为空"
     else:
+        # 一次向模型要「所有账号合计 80%」的量：n_ai 是每号配额，×账号数 是总需求，
+        # 留 20% 余量给去重/分链损耗（分不匀时还有热搜池兜底）。per 调大后 want 同步变大，
+        # 所以 _ai_one_provider 里对 max_tokens 做了天花板保护，别被憋成 HTTP 400。
         want = max(n_ai + 15, int(n_ai * len(names) * 0.8))
         diag = {}
         meta["ai_diag"] = diag
         try:
-            chains, usage = _ai_hotwords(pool, want, diag, need=n_ai)
+            # need 是「够了就别再问下一个模型」的门槛。原来给的是 n_ai（每号配额，80），
+            # 模型给到 80 条就收工，可两号实际要 160 条 —— 差的那一半只能拿热搜原句补，
+            # 词表就跟「AI 只出了一半」没区别。现在门槛＝want（本次真正要的量）。
+            chains, usage = _ai_hotwords(pool, want, diag, need=want)
             # 模型不一定守规则 6（会写「提前退保 谣言」「云旗 郝熠然 起诉 红秀」）。
             # 整组丢而不是只删那个词：链首被挡掉后，剩下的追问会变成「红秀 怎么了」
             # 这种没头没尾的孤立词，比不写还怪。

@@ -20,8 +20,10 @@
 
   "temperature": 0.95,
   "timeout": 60,
-  "words_per_account": 60,
+  "words_per_account": 100,
+  "feed_n": 120,
   "enable": true,
 
-  "_注意": "base_url 只写到 /v1，脚本自己拼 /chat/completions；模型名要用平台文档里的叫法。platforms 和 models 二选一即可，都不配就是单条，行为和最早版本一样。"
+  "_注意": "base_url 只写到 /v1，脚本自己拼 /chat/completions；模型名要用平台文档里的叫法。platforms 和 models 二选一即可，都不配就是单条，行为和最早版本一样。",
+  "_注意2": "words_per_account = 每账号生成多少条（默认 100）；feed_n = 喂给模型的素材条数（默认 120，按平台分层抽样，小平台不会整块丢）。这两个值一旦写进 AI_CONFIG，就盖过脚本内置默认值。"
 }
