@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.15
+// @version      1.3.16
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -2169,13 +2169,13 @@ const __scBgKeepAlive = (function() {
         async fetchContainerWords() {
             /* 没和 zy.py 打通（脱离容器单独用 / 端口表还没发布）就别白等 6 个端口：
                一次 6×2s 的超时对每轮都是净损耗，而这种情况本来也拿不到词。 */
-            if (!this._fromTable && !this.accountName && !this.accountEmail) return null;
-            /* 邮箱优先：容器按邮箱索引词文件，目录名对不上也能取到自己的那份；
-               没邮箱（旧端口表 / 没配 email）才退回按目录名取，行为与 1.2.28 以前一致。 */
+            if (!this._fromTable && !this.accountEmail) return null;
+            /* 只按邮箱取词：邮箱是 BING_ACCOUNTS 里登录比对那个，词文件和端口表都由
+               zy.py 从同一份配置派生，必然一致（v1.3.15 起不再拿目录名当身份）。
+               没有邮箱就不带参数——拿回兜底池，由调用方按 fallback/accounts 判断，
+               而不是退回 ?name=<目录>：目录名和身份本来就是两回事。 */
             const email = String(this.accountEmail || "").toLowerCase();
-            const name = this.accountName || "";
-            const q = email ? ("?email=" + encodeURIComponent(email))
-                : (name ? ("?name=" + encodeURIComponent(name)) : "");
+            const q = email ? ("?email=" + encodeURIComponent(email)) : "";
             for (const base of PORT_TABLE_URLS) {
                 const url = base.replace("zy-ports.json", "zy-hotwords.json") + q;
                 try {
@@ -6967,16 +6967,19 @@ const __scBgKeepAlive = (function() {
                     const wantEmail = String(cw.email || "").toLowerCase();
                     const mineDir = String(PortResolver.accountName || "");
                     const mineEmail = String(PortResolver.accountEmail || "").toLowerCase();
-                    /* 只有两端都有邮箱才判得了「是不是我的」——这是唯一允许报「拿错了」的情形。
-                       缺一端（旧词文件没 email / 端口表没给 email）→ 无从判断，不报警，
-                       也不退回按目录名比：目录名和身份本来是两回事，拿它比只会又变成误报。 */
-                    const byEmail = !!(wantEmail && mineEmail);
-                    const same = byEmail && wantEmail === mineEmail;
-                    /* 兜底池：单目录时兜底池本来就是本目录那份词，不报警；多目录又邮箱对不上才警告。 */
+                    /* 邮箱是唯一判据，且两端必然来自同一份 BING_ACCOUNTS，所以：
+                       相等 = 是我的；不等 = 配置改错或浏览器换了登录账号，必须报出来。
+                       缺邮箱不是「无法判断」而是「版本不齐」，同样要报（带原因），
+                       静默放过只会让串号重新变成看不见的问题。 */
+                    const same = !!(wantEmail && mineEmail && wantEmail === mineEmail);
+                    /* 兜底池：单目录时兜底池本来就是本目录那份词，不算拿错。 */
                     const solo = cw.fallback === true && Number(cw.accounts || 0) === 1;
-                    const mismatch = byEmail && !same && !solo;
-                    /* 确认是自己的就把本地记录对齐服务端：目录名以服务端为准（它才是目录的权威），
-                       邮箱以服务端为准（大小写、拼写差异一并抹平）。 */
+                    const mismatch = !solo && !same;
+                    const why = same ? ""
+                        : !wantEmail ? "词文件没带邮箱"
+                        : !mineEmail ? "本地没记邮箱，端口表没给"
+                        : `${mineEmail} ≠ ${wantEmail}`;
+                    /* 确认是自己的就把本地目录名/邮箱对齐服务端，免得日志和链状态键各说各话。 */
                     if ((solo || same) && (dir || wantEmail)) {
                         if (dir && dir !== mineDir) {
                             PortResolver.accountName = dir;
@@ -6988,14 +6991,11 @@ const __scBgKeepAlive = (function() {
                         }
                     }
                     const who = (dir || "?") + (wantEmail ? ` <${wantEmail}>` : "");
-                    const myWho = (mineDir || "未认领") + (mineEmail ? ` <${mineEmail}>` : "");
-                    const unverified = !byEmail
-                        ? `（未比对邮箱：${wantEmail ? "本地没记" : "词文件没带"}）` : "";
                     Utils.log("🔥", `使用容器搜索词：${cw.words.length} 条`
                         + (Array.isArray(cw.chains) && cw.chains.length ? ` / ${cw.chains.length} 组话题链` : " / 无话题链")
                         + `（${solo ? `目录 ${who}（单账号，兜底池即本目录那份词）`
-                            : mismatch ? `⚠️ 没拿到本目录（${myWho}）的，用的是 ${who} 的兜底池`
-                            : `目录 ${who}${unverified}`}`
+                            : mismatch ? `⚠️ 没拿到本目录的（${why}），用的是 ${who} 的兜底池`
+                            : `目录 ${who}`}`
                         + `，来源 ${cw.source === "ai" ? "AI 生成" : cw.source === "hotboard" ? "热搜兜底" : (cw.source || "?")}）`);
                     return;
                 }
