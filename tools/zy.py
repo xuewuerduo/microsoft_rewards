@@ -195,7 +195,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.25"
+__version__ = "1.2.26"
 
 import os
 import re
@@ -1608,10 +1608,27 @@ def _distribute_chains(chains, n_accounts, per):
     return [{"chains": p, "words": [w for c in p for w in c]} for p in picked]
 
 
-def _distribute(words, n_accounts, per):
-    """纯词表分发（热搜兜底用）：允许重叠，但集合不能完全相同。"""
+def _distribute(words, n_accounts, per, disjoint=False):
+    """纯词表分发。disjoint=False（直采用）：允许重叠，只要集合不完全相同；
+    disjoint=True（热搜兜底 / 其余非直采词）：**各号互斥**，一个词只发给一个号。"""
     if not words:
         return [[] for _ in range(n_accounts)]
+    if disjoint:
+        # 轮转派发，和 _distribute_chains 一个思路：谁少给谁，每词只发一次。
+        # 池子不够分满时，后面的号少几条（收口会再兜一次），但绝不重复。
+        picked = [[] for _ in range(n_accounts)]
+        counts = [0] * n_accounts
+        bag = words[:]
+        random.shuffle(bag)
+        for w in bag:
+            cands = [i for i in range(n_accounts) if counts[i] < per]
+            if not cands:
+                break
+            i = min(cands, key=lambda k: (counts[k], random.random()))   # 少的先拿，同分随机
+            picked[i].append(w)
+            counts[i] += 1
+        return picked
+
     out, seen_sets = [], []
     k = min(per, len(words))
     if len(words) <= per + 5 and n_accounts > 1:
@@ -1826,9 +1843,10 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
         picked = _distribute_chains(chains, len(names), n_ai)
     else:
         # 兜底模式没有 AI 词，也就没有「AI 配额 + 直采配额」的拆分，整表按 per 分。
+        # 这些词不是直采来的，要求各号互斥（disjoint=True）：一个号搜过的词，别的号不再搜。
         dist_per = n_ai if meta["ai_words"] else per
         picked = [{"chains": [], "words": ws}
-                  for ws in _distribute(words, len(names), dist_per)]
+                  for ws in _distribute(words, len(names), dist_per, disjoint=True)]
 
     mapping = {n: {"chains": picked[i]["chains"], "words": list(picked[i]["words"])}
                for i, n in enumerate(names)}
@@ -1870,6 +1888,7 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
         fill += [w for w in pool if w not in taken and _soft_ok(w)]
         taken = set(fill)
         fill += [w for w in pool if w not in taken]
+        used_fill = set()            # 已经补给某个号的词：跨号互斥，补过的不能再补
         for n in names:
             item = mapping[n]
             chained = [w for c in item["chains"] if len(c) >= 2 for w in c]
@@ -1878,9 +1897,21 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
             short = per - len(chained) - len(solo)
             if short > 0:
                 have = set(item["words"])
+                # 别的号已经拿走的「非直采」词，这个号也不能再补——除了直采词以外全部互斥。
+                # 直采是每号从同一批热搜实体词里各抽的（用户明确放行），所以要从 others 里剔掉，
+                # 否则会出现「A 的直采词挡住了 B 的补位」这种自找的缺条。
+                others = set()
+                for m2 in names:
+                    if m2 == n:
+                        continue
+                    others |= (set(mapping[m2]["words"])
+                               - set(per_acc_direct.get(m2, [])))
                 bag = fill[:]
-                random.shuffle(bag)      # 各号补的词不一样，避免两个号尾部一模一样
-                solo.extend([w for w in bag if w not in have][:short])
+                random.shuffle(bag)
+                add = [w for w in bag
+                       if w not in have and w not in used_fill and w not in others][:short]
+                solo.extend(add)
+                used_fill.update(add)
             item["words"] = (chained + solo)[:per]
         # 裁过之后重新数直采（只数真正补进去、且裁完还在的），日志才不会自相矛盾：
         # 「实际直采 12 条/号」和明细里的「其中直采 8」说的是两件事——后者只数独立词。
