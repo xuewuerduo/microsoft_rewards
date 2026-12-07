@@ -59,7 +59,7 @@ sc_deploy.py — 脚本猫（ScriptCat）扩展 + 脚本「一键部署 / 更新
 """
 
 # 项目版本号：与 microsoft-rewards.user.js @version / zy.py 保持一致，便于部署核对。
-__version__ = "1.1.6"
+__version__ = "1.1.7"
 
 import argparse
 import atexit
@@ -341,19 +341,35 @@ def _ext_ids_ordered(targets, prefer=None):
     return out
 
 
-def _valid_ext_page(ws):
-    """扩展页面有效性：能拿到 chrome.runtime.id 才算真的加载了扩展页面（否则是 404 错误页）"""
+def _ext_page_state(ws):
+    """扩展页面的健康状态：ok / zombie / bad。
+
+    只查 chrome.runtime.id 是不够的（v1.1.7 起的教训）：扩展被 reload 或更新之后，
+    旧页面会变成「僵尸页」——chrome 对象还在、runtime.id 还能读到，但 chrome.storage
+    已经变成 undefined。此时：
+      · _cfg_set 返回错误字符串 → 日志「❌ 开启静默更新失败」
+      · _GRANT_COOKIE_JS 第 5 行 chrome.storage.local 直接抛
+        「TypeError: Cannot read properties of undefined (reading 'local')」
+    两者根因相同。所以必须连 storage 一起验，僵尸页判无效并关掉重开。
+    """
     sess = None
     try:
         sess = _CdpSession(ws)
-        return bool(sess.evaluate(
-            "(function(){try{return !!(window.chrome&&chrome.runtime&&chrome.runtime.id)}"
-            "catch(e){return false}})()", timeout=10))
+        return sess.evaluate(
+            "(function(){try{"
+            "if(!(window.chrome&&chrome.runtime&&chrome.runtime.id))return 'bad';"
+            "return (chrome.storage&&chrome.storage.local)?'ok':'zombie';"
+            "}catch(e){return 'bad'}})()", timeout=10) or "bad"
     except Exception:
-        return False
+        return "bad"
     finally:
         if sess:
             sess.close()
+
+
+def _valid_ext_page(ws):
+    """扩展页面有效性：能拿到 chrome.runtime.id 且 chrome.storage 可用才算真的可用。"""
+    return _ext_page_state(ws) == "ok"
 
 
 def ext_page_ws(port, auto_open=True, verbose=True, ext_id=None, log=None):
@@ -366,11 +382,18 @@ def ext_page_ws(port, auto_open=True, verbose=True, ext_id=None, log=None):
              and t.get("webSocketDebuggerUrl")]
     if ext_id:
         pages.sort(key=lambda t: 0 if ("//%s/" % ext_id) in (t.get("url") or "") else 1)
-    # 已有扩展页面：必须校验通过（否则是上次留下的 404 错误页）
+    # 已有扩展页面：必须校验通过（否则是上次留下的 404 错误页 / 扩展重载后的僵尸页）
     for t in pages:
         if not ext_id or ("//%s/" % ext_id) in (t.get("url") or "") or len(pages) == 1:
-            if _valid_ext_page(t["webSocketDebuggerUrl"]):
+            state = _ext_page_state(t["webSocketDebuggerUrl"])
+            if state == "ok":
                 return t["webSocketDebuggerUrl"]
+            if state == "zombie":
+                # 僵尸页（扩展 reload/更新后 chrome.storage 已失效）：留着它只会让
+                # 每一轮都抓到同一个坏页面、每一轮都写不进配置。关掉，下面会新开一个。
+                log("    [!] 关掉失效的扩展页面（扩展重载后 storage 已不可用）: %s"
+                    % (t.get("url") or "")[:80])
+                close_page(port, t.get("id") or "")
 
     ids = _ext_ids_ordered(targets, prefer=ext_id)
     if not ids:
@@ -1851,17 +1874,44 @@ def ensure_ext_current(port, ext_id, ext_dir=None, allow_store=True, log=print,
 def set_silent_update(port, ext_id=None, log=print):
     """打开「静默更新非重大变更」。返回 (ok, changed)。
     changed=True 表示刚写入，必须 reload 扩展才生效（SW 里缓存了旧值）。
-    注意：这个键不在本地键白名单里，实际落在 chrome.storage.sync 的 system_ 前缀下。"""
+    注意：这个键不在本地键白名单里，实际落在 chrome.storage.sync 的 system_ 前缀下。
+
+    通道顺序（v1.1.7 起）：先扩展页面，写不进去再走 service worker。
+    以前只有扩展页面一条路，一旦页面是扩展重载后的僵尸页（storage undefined），
+    这里就永久返回 False，日志固定一行「❌ 开启静默更新失败」——而同一个
+    storage.sync 在 SW 里完全可写，没必要因为一个坏页面放弃。
+    """
+    key = "system_silence_update_script"
+
+    def attempt(sess):
+        cur = _cfg_get(sess, key, "sync")
+        if cur.get(key) is True:
+            return True, False                      # 已经是开的
+        return (_cfg_set(sess, {key: True}, "sync") == "ok"), True
+
     ws = ext_page_ws(port, ext_id=ext_id, log=log)
-    if not ws:
-        return False, False
-    sess = _CdpSession(ws)
+    if ws:
+        sess = _CdpSession(ws)
+        try:
+            ok, changed = attempt(sess)
+            if ok:
+                return True, changed
+            log("    [!] 扩展页面写不进 storage.sync，改用 service worker 通道")
+        finally:
+            sess.close()
+
     try:
-        cur = _cfg_get(sess, "system_silence_update_script", "sync")
-        if cur.get("system_silence_update_script") is True:
-            return True, False
-        r = _cfg_set(sess, {"system_silence_update_script": True}, "sync")
-        return (r == "ok"), True
+        sw = sw_ws(port)
+    except Exception:
+        sw = None
+    if not sw:
+        return False, False
+    sess = _CdpSession(sw)
+    try:
+        ok, changed = attempt(sess)
+        if ok:
+            log("    · 静默更新开关经 service worker 写入（storage.sync 与页面同源）")
+        return ok, changed
     finally:
         sess.close()
 
@@ -1871,6 +1921,12 @@ _GRANT_COOKIE_JS = r"""(async function(){
   var UUID = "__UUID__", HOSTS = __HOSTS__, RUN = __RUN__;
   var out = {written: [], existed: [], errors: [], rows: [], resetFlags: null, run: null};
   var now = Date.now();
+  // 扩展 reload/更新后旧页面会变成僵尸页：chrome.storage 变 undefined，
+  // 下一句直接抛 TypeError（reading 'local'）。这里先探一次，给一句人能看懂的话。
+  if (!(window.chrome && chrome.storage && chrome.storage.local)) {
+    out.errors.push("当前页面 chrome.storage 不可用（扩展可能刚重载）");
+    return JSON.stringify(out);
+  }
   var all0 = await chrome.storage.local.get(null);
 
   // SW 冻结时 chrome.runtime.sendMessage 的回调可能永远不来。

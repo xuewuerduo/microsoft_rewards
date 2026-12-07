@@ -15,6 +15,55 @@
 
 ---
 
+## v1.1.7 · 2026-12-07（仅 sc_deploy.py：修「扩展页面失效导致静默更新/授权失败」）
+
+> `tools/sc_deploy.py` 1.1.6 → **1.1.7**（2768 行 / `210b356e`，纯 LF，远端 raw 应与本地同指纹）。
+
+### 线上现象
+
+部署阶段日志固定两行：
+
+```
+INFO |    ❌ 开启「静默更新」失败 — 更新时可能只提示、不自动安装
+INFO |    [!] [扩展页面] 授权失败: 页面脚本异常: TypeError: Cannot read properties of undefined (reading 'local')
+```
+
+### 根因
+
+扩展被 reload 或更新之后，**旧的扩展页面会变成「僵尸页」**：`chrome` 对象还在、
+`chrome.runtime.id` 还能读到（所以旧的有效性校验判它「通过」），但 `chrome.storage`
+已经变成 `undefined`。于是：
+
+- `set_silent_update()` 往 `storage.sync` 写 → 返回错误字符串 → 判失败，日志报「开启静默更新失败」；
+- `grant_cookie()` 的脚本第 5 行 `chrome.storage.local.get(null)` → 抛 `reading 'local'`。
+
+两行日志是**同一个坏页面**造成的。`_valid_ext_page()` 以前只验 `chrome.runtime.id`，
+挡得住 404 错误页，挡不住僵尸页。
+
+### 改了什么
+
+| 位置 | 改动 |
+|---|---|
+| 新增 `_ext_page_state()` | 返回 `ok` / `zombie` / `bad`：`ok` = runtime.id + storage.local 都有 |
+| `_valid_ext_page()` | 改为 `state == "ok"`，僵尸页不再算有效 |
+| `ext_page_ws()` | 撞到僵尸页**直接关掉**并打一行提示，然后走「新开页面」路径——不再每一轮都抓到同一个坏页面 |
+| `set_silent_update()` | 加 service worker 兜底通道：页面写不进 `storage.sync` 就换 SW 再写一次（同一个 storage 区，等价） |
+| `_GRANT_COOKIE_JS` | 开头先探 `chrome.storage`，不可用就返回「当前页面 chrome.storage 不可用（扩展可能刚重载）」，不再抛看不懂的 TypeError |
+
+### 怎么验证
+
+- 真机：下次启动若还有僵尸页，日志会出现 `[!] 关掉失效的扩展页面（扩展重载后 storage 已不可用）`，
+  随后「静默更新」与 Cookie 授权都应正常；
+- 若页面实在写不进，会出现 `· 静默更新开关经 service worker 写入`；
+- 授权那行从 `页面脚本异常: TypeError...` 变成可读的中文原因（或直接成功）。
+
+### 影响
+
+签到本身不受影响（Cookie 授权一直有 SW 兜底通道）。只有「静默更新」这一项会因坏页面永久失败，
+表现为脚本有新版本时只提示、不自动装。
+
+---
+
 ## v1.2.27 · 2026-12-07（仅 zy.py：词源按账号数线性放大，每号保底够）
 
 > `tools/zy.py` 1.2.26 → **1.2.27**（6802 行 / `c567bfef`，纯 LF，远端 raw 应与本地同指纹）。

@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.3.12** | 第 4 行 `// @version` |
 | 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.27 | `__version__` |
-| 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
+| 部署工具 `tools/sc_deploy.py` | 1.1.7 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
 > 版本号撞车是正常的（脚本 1.2.0 和 `zy.py` 将来的 1.2.0 是两次无关的发布）。
