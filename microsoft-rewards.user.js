@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.8
+// @version      1.3.9
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -10831,6 +10831,11 @@ const __scBgKeepAlive = (function() {
                         Utils.log("📅", "开始执行每日活动任务...");
                         await Utils.randomDelay();
                         dailySetRes = await withRetry(() => this.doDailySet(roundDeadline), "每日活动");
+                        if (dailySetRes) {
+                            /* 记「哪天做成过」：每日活动当天只跑一次，后面几轮 dailySetRes 是 null，
+                               只看本轮结果会让做完的项在汇总里变回 ⏳（见下面 dailyOk 的注释） */
+                            try { GM_setValue("Config.dailySetDay", Utils.getTodayNum()); } catch (_) {}
+                        }
                         RoundPlan.markOneshotDone("每日活动");
                     } },
                     { name: "国际版每日活动", run: async () => {
@@ -10985,7 +10990,16 @@ const __scBgKeepAlive = (function() {
                     const searchOk = info.pc.progress >= info.pc.max;
                     const promosOk = this.promosDate === today;
                     const promosUnknown = !!RewardsAuto.state.promosUnknown && !promosOk;
-                    const dailyOk = !!dailySetRes;
+                    /* 每日活动是「当天一次」的：补漏轮不重跑，dailySetRes 必为 null。
+                       1.3.8 及以前只看本轮结果（!!dailySetRes），于是 16:03 已经做完的项
+                       从 17:00 起每轮都显示 ⏳ —— 达标卡在 4/5 上不去，还喂给 zy.py 一个
+                       永远不变的读数，12-07 19:03 就因此被判「连续 2 轮没进展」。
+                       改成认「当天做成过的痕迹」：今天的成功标记 / 被记为已交卷的项。
+                       本轮真跑了就以本轮结果为准（false 时不看旧标记）。 */
+                    const dailySetDay = Number(GM_getValue("Config.dailySetDay", 0)) || 0;
+                    const dailyOk = dailySetRes === null
+                        ? (dailySetDay === today || RoundPlan.oneshotDone("每日活动"))
+                        : !!dailySetRes;
                     /* 国际版每日活动是额外 25 分，不参与「全部完成」判定，只做展示。
                        intlDailyRes 为 false 表示本轮交卷有失败；null 表示没跑（封盘/关闭）。 */
                     const intlOk = !Utils.taskOn("Tasks.intlDaily") || intlDailyRes !== false;
@@ -11053,7 +11067,10 @@ const __scBgKeepAlive = (function() {
                     } else {
                         row("🧩 活动卡片", promosOn, promosOk, "");
                     }
-                    row("✨ 每日活动", true, dailyOk, this.dailySetSummary || "");
+                    /* 没在本轮跑（补漏轮）时 dailySetSummary 是空的，补一句「今日已完成」，
+                       不然只显示一个 ✅ 看不出是刚做的还是早就做完的 */
+                    row("✨ 每日活动", true, dailyOk,
+                        this.dailySetSummary || (dailyOk && dailySetRes === null ? "今日已完成" : ""));
                     const intlOn = Utils.taskOn("Tasks.intlDaily");
                     const intlFound = Number(RewardsAuto.state.intlFound) || 0;
                     if (!intlOn) {
