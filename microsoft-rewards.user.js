@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.13
+// @version      1.3.14
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -2106,6 +2106,10 @@ const __scBgKeepAlive = (function() {
         /* 认领端口时从端口表拿到的账号名（如 long）；容器按这个名字下发当日搜索词。
            存 GM 是因为 @crontab 每轮都是新上下文，内存名不能跨轮活。 */
         accountName: (() => { try { return String(GM_getValue("Config.accountName", "") || ""); } catch (_) { return ""; } })(),
+        /* 同一台浏览器的登录邮箱（端口表里的 email，来自面板 BING_ACCOUNTS）。
+           取词只用它比对：账号名 = 用户目录名，目录改名 / 本地记错都会对不上，
+           邮箱是登录比对那个，两端天然一致，不会串号。 */
+        accountEmail: (() => { try { return String(GM_getValue("Config.accountEmail", "") || "").toLowerCase(); } catch (_) { return ""; } })(),
         /* 认领日志节流：映射稳定后别每轮刷屏，只在「首次 / 映射变化」时打一条；
            失败类按天去重。存 GM 而不是内存，因为 @crontab 每轮都是新后台上下文。 */
         _today() {
@@ -2165,9 +2169,13 @@ const __scBgKeepAlive = (function() {
         async fetchContainerWords() {
             /* 没和 zy.py 打通（脱离容器单独用 / 端口表还没发布）就别白等 6 个端口：
                一次 6×2s 的超时对每轮都是净损耗，而这种情况本来也拿不到词。 */
-            if (!this._fromTable && !this.accountName) return null;
+            if (!this._fromTable && !this.accountName && !this.accountEmail) return null;
+            /* 邮箱优先：容器按邮箱索引词文件，账号名对不上也能取到自己的那份；
+               没邮箱（旧端口表 / 没配 email）才退回账号名，行为与 1.2.28 以前一致。 */
+            const email = String(this.accountEmail || "").toLowerCase();
             const name = this.accountName || "";
-            const q = name ? ("?name=" + encodeURIComponent(name)) : "";
+            const q = email ? ("?email=" + encodeURIComponent(email))
+                : (name ? ("?name=" + encodeURIComponent(name)) : "");
             for (const base of PORT_TABLE_URLS) {
                 const url = base.replace("zy-ports.json", "zy-hotwords.json") + q;
                 try {
@@ -2197,7 +2205,9 @@ const __scBgKeepAlive = (function() {
                         chains: chains,
                         source: String(j.source || ""),
                         name: String(j.name || ""),
+                        email: String(j.email || "").toLowerCase(),
                         fallback: j.fallback === true,
+                        fallbackFrom: String(j.fallbackFrom || ""),
                         accounts: Number(j.accounts || 0),
                         date: String(j.date || ""),
                     };
@@ -2235,7 +2245,8 @@ const __scBgKeepAlive = (function() {
             for (const name of Object.keys(table.accounts)) {
                 const info = table.accounts[name] || {};
                 if (String(info.muid || "").toLowerCase() === muid.toLowerCase()) {
-                    mine = { name: name, port: Number(info.port) || 0 };
+                    mine = { name: name, port: Number(info.port) || 0,
+                             email: String(info.email || "").toLowerCase() };
                     break;
                 }
             }
@@ -2246,9 +2257,15 @@ const __scBgKeepAlive = (function() {
                 return 0;
             }
             if (!mine.port) return 0;
-            /* 记住自己是谁：容器按「账号名」下发当日搜索词，认领到端口的同时就知道了名字 */
+            /* 记住自己是谁：容器按「账号名」下发当日搜索词，认领到端口的同时就知道了名字。
+               邮箱一并记下——取词以邮箱为准，名字只用于日志和兜底。
+               端口表没给邮箱（zy.py 旧版 / 没配 email）时**保留旧值**，别把记过的邮箱清掉。 */
             this.accountName = mine.name;
             try { GM_setValue("Config.accountName", mine.name); } catch (_) {}
+            if (mine.email) {
+                this.accountEmail = mine.email;
+                try { GM_setValue("Config.accountEmail", this.accountEmail); } catch (_) {}
+            }
             if (CDP.PORT !== mine.port) {
                 CDP.PORT = mine.port;
                 /* 端口变了：旧的探测结果与开页缓存全部作废 */
@@ -6946,23 +6963,38 @@ const __scBgKeepAlive = (function() {
                     cache.date = today;        // 容器词池本身就是当日生成，直接按今天复用
                     this.saveHotCache();
                     const want = String(cw.name || "");
+                    const wantEmail = String(cw.email || "").toLowerCase();
                     const mineName = String(PortResolver.accountName || "");
-                    /* 兜底池标记（zy.py 1.2.28 起下发）：
-                       ① fallback + 只有 1 个账号 → 兜底池就是本账号那份词，只是名字没对上
-                          （单账号时 /zy-hotwords.json?name=X 未命中会退回第一个账号的文件），
-                          不该报「拿错了别人的」；顺手把本地记错的名字纠正成服务端的。
-                       ② 多账号才是真的没拿到自己的，必须警告。 */
+                    const mineEmail = String(PortResolver.accountEmail || "").toLowerCase();
+                    /* 身份比对**以邮箱为准**（zy.py 1.2.29 起 payload 带 email）：
+                       邮箱两端都来自 BING_ACCOUNTS，改用户目录名、本地记错名字都不会误判。
+                       只有容器没给邮箱（旧文件 / 没配 email）才退回按名字比。 */
+                    const byEmail = !!(wantEmail && mineEmail);
+                    const same = byEmail ? (wantEmail === mineEmail)
+                        : (!want || !mineName ? true : want === mineName);
+                    /* 兜底池标记：① 单账号 → 兜底池就是本账号那份词，不报警并顺手纠正本地记录；
+                       ② 多账号 → 真的没拿到自己的（按邮箱没命中），必须警告。 */
                     const solo = cw.fallback === true && Number(cw.accounts || 0) === 1;
-                    const mismatch = !solo && want && mineName && want !== mineName;
-                    if (solo && want && want !== mineName) {
-                        PortResolver.accountName = want;
-                        try { GM_setValue("Config.accountName", want); } catch (_) {}
+                    const mismatch = !solo && !same;
+                    /* 确认是自己的（单账号兜底 / 邮箱或名字比对通过）就把本地记录对齐服务端：
+                       目录改名后名字会变，邮箱不会——以服务端为准，日志和链状态键才不会各说各话。 */
+                    if ((solo || same) && want) {
+                        if (want !== mineName) {
+                            PortResolver.accountName = want;
+                            try { GM_setValue("Config.accountName", want); } catch (_) {}
+                        }
+                        if (wantEmail && wantEmail !== mineEmail) {
+                            PortResolver.accountEmail = wantEmail;
+                            try { GM_setValue("Config.accountEmail", wantEmail); } catch (_) {}
+                        }
                     }
+                    const who = (want || "?") + (wantEmail ? ` <${wantEmail}>` : "");
+                    const myWho = (mineName || "未认领") + (mineEmail ? ` <${mineEmail}>` : "");
                     Utils.log("🔥", `使用容器搜索词：${cw.words.length} 条`
                         + (Array.isArray(cw.chains) && cw.chains.length ? ` / ${cw.chains.length} 组话题链` : " / 无话题链")
-                        + `（${solo ? `账号 ${want}（单账号，兜底池即本账号的词）`
-                            : mismatch ? `⚠️ 没拿到本账号（${mineName || "未认领"}）的，用的是 ${want} 的兜底池`
-                            : `账号 ${want || "?"}`}`
+                        + `（${solo ? `账号 ${who}（单账号，兜底池即本账号的词）`
+                            : mismatch ? `⚠️ 没拿到本账号（${myWho}）的，用的是 ${who} 的兜底池`
+                            : `账号 ${who}`}`
                         + `，来源 ${cw.source === "ai" ? "AI 生成" : cw.source === "hotboard" ? "热搜兜底" : (cw.source || "?")}）`);
                     return;
                 }
@@ -7161,7 +7193,9 @@ const __scBgKeepAlive = (function() {
 
         chainState() {
             const today = Utils.getTodayNum();
-            const name = String(PortResolver.accountName || "");
+            /* 用「账号名，没名字就用邮箱」当状态键：老用户名字已存在 → 键不变，
+               跨天历史不会因为这次升级清掉；只有名字缺失（认领失败过）才落到邮箱。 */
+            const name = String(PortResolver.accountName || PortResolver.accountEmail || "");
             const raw = GM_getValue("Config.wordChainState", null);
             const st = (raw && typeof raw === "object") ? raw : {};
             if (Number(st.date) !== today || String(st.name || "") !== name) {

@@ -195,7 +195,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.28"
+__version__ = "1.2.29"
 
 import os
 import re
@@ -377,6 +377,10 @@ _PORT_MAP_TEXT = ""
 _PORT_MAP_LOCK = threading.Lock()
 # 账号名 → 该账号当日搜索词文件内容（JSON 文本）；"_default" 是取不到账号名时的兜底
 _HOTWORDS_TEXT = {"_default": ""}
+# 邮箱（小写）→ 账号名。**取词的唯一可靠键**：
+# 账号名 = 用户目录名（long/marvin），改目录名、脚本本地记错都会对不上，
+# 邮箱是 BING_ACCOUNTS 里登录比对用的那个，两端都能拿到，不会串号。
+_HOTWORDS_EMAIL = {}
 
 
 class _PlanHandler(http.server.BaseHTTPRequestHandler):
@@ -392,10 +396,15 @@ class _PlanHandler(http.server.BaseHTTPRequestHandler):
         elif path in ("/zy-ports.json", "/zy-ports"):
             body = (_PORT_MAP_TEXT or "").encode("utf-8")
         elif path in ("/zy-hotwords.json", "/zy-hotwords"):
-            # ?name=<账号名>：脚本猫认领到自己的账号后按名字取词，取不到给兜底池
+            # ?email=<邮箱> 优先（唯一可靠），其次 ?name=<账号名>（老脚本/兼容），
+            # 都没有或没命中 → 兜底池（带 fallback 标记，脚本据此区分「自己的」还是「别人的」）
             q = parse_qs(urlparse(self.path or "").query)
+            email = (q.get("email") or [""])[0].strip().lower()
             name = (q.get("name") or [""])[0].strip()
-            body = (_HOTWORDS_TEXT.get(name) or _HOTWORDS_TEXT.get("_default") or "").encode("utf-8")
+            # 两个参数都先当邮箱查一次：脚本按邮箱请求，手工用 ?name=<邮箱> 验证也能命中
+            key = (_HOTWORDS_EMAIL.get(email) or _HOTWORDS_EMAIL.get(name.lower())
+                   or name or email)
+            body = (_HOTWORDS_TEXT.get(key) or _HOTWORDS_TEXT.get("_default") or "").encode("utf-8")
         else:
             self.send_error(404, "Not Found")
             return
@@ -1972,15 +1981,20 @@ def _save_hotwords_state(day, source, mapping):
         logger.warning(f"⚠️ 写搜索词状态失败：{e}")
 
 
-def _write_hotwords(mapping, source, day):
+def _write_hotwords(mapping, source, day, emails=None):
     """每账号一个文件（+ noVNC 静态目录双写），并写进内存供 47831 接口应答。
     `data[].title` 保持扁平（脚本兜底 / 旧版都能读）；
-    `chains` 是话题链分组，脚本靠它把一组词连着搜。"""
+    `chains` 是话题链分组，脚本靠它把一组词连着搜。
+    `emails` = {账号名: 邮箱}，写进 payload 并建「邮箱 → 词文件」索引，
+    脚本改用邮箱取词，不再依赖目录名。"""
+    emails = emails or {}
     for name, item in mapping.items():
         chains = _acc_chains(item)          # 只写 ≥2 条的组（单条从 data 里随机抽）
         words = list(item.get("words") or [w for c in chains for w in c])
+        email = str(emails.get(name) or "").strip().lower()
         payload = {
             "name": name,
+            "email": email,
             "date": day,
             "source": source,
             "count": len(words),
@@ -1991,6 +2005,8 @@ def _write_hotwords(mapping, source, day):
         }
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         _HOTWORDS_TEXT[name] = text
+        if email:
+            _HOTWORDS_EMAIL[email] = name
         for p in (os.path.join(HOTWORDS_DIR, f"{name}.json"),
                   os.path.join(HOTWORDS_SERVED_DIR, f"zy-hotwords-{name}.json")):
             try:
@@ -2016,18 +2032,33 @@ def _write_hotwords(mapping, source, day):
 
 
 def _load_hotwords_into_memory(names):
-    """复用当天结果时把磁盘文件灌回内存（zy.py 重启后内存是空的）"""
+    """复用当天结果时把磁盘文件灌回内存（zy.py 重启后内存是空的）。
+    同时从 payload 里的 email 重建「邮箱 → 账号名」索引，重启后按邮箱取词照样命中。"""
     for n in names:
         try:
             text = Path(os.path.join(HOTWORDS_DIR, f"{n}.json")).read_text(encoding="utf-8")
             if text.strip():
                 _HOTWORDS_TEXT[n] = text
+                try:
+                    em = str((json.loads(text).get("email") or "")).strip().lower()
+                    if em:
+                        _HOTWORDS_EMAIL[em] = n
+                except Exception:
+                    pass
         except Exception:
             pass
     if not _HOTWORDS_TEXT.get("_default"):
+        # 兜底池同样要打标记：否则脚本拿到的是「名字写着 long 的内容」，
+        # 会以为拿错了别人的词（单账号时兜底池其实就是自己的）。
         for n in names:
             if _HOTWORDS_TEXT.get(n):
-                _HOTWORDS_TEXT["_default"] = _HOTWORDS_TEXT[n]
+                try:
+                    d = json.loads(_HOTWORDS_TEXT[n])
+                    d["fallback"] = True
+                    d["fallbackFrom"] = n
+                    _HOTWORDS_TEXT["_default"] = json.dumps(d, ensure_ascii=False, indent=2)
+                except Exception:
+                    _HOTWORDS_TEXT["_default"] = _HOTWORDS_TEXT[n]
                 break
 
 
@@ -2040,6 +2071,13 @@ def generate_hotwords(accounts):
     names = [str(a.get("name") or "").strip() for a in accounts if a.get("name")]
     if not names:
         return
+    # 账号名 → 邮箱：脚本按邮箱取词（目录名会变、本地可能记错，邮箱不会）
+    emails = {}
+    for a in accounts:
+        n = str(a.get("name") or "").strip()
+        em = str(a.get("email") or "").strip().lower()
+        if n and em:
+            emails[n] = em
     day = time.strftime("%Y-%m-%d")
     per = AI_WORDS_PER_ACCOUNT
 
@@ -2049,6 +2087,11 @@ def generate_hotwords(accounts):
         got = st.get("names") or {}
         if st.get("date") == day and all(got.get(n, 0) >= max(20, per // 2) for n in names):
             _load_hotwords_into_memory(names)
+            # 旧文件里可能没有 email 字段（1.2.29 之前生成的），用配置里的邮箱补索引，
+            # 否则脚本按邮箱请求会落到兜底池。
+            for n, em in emails.items():
+                if _HOTWORDS_TEXT.get(n):
+                    _HOTWORDS_EMAIL[em] = n
             logger.info(f"🔤 复用今日搜索词：{len(names)} 个账号（{day}，{st.get('source')}），不再重复生成")
             return
 
@@ -2081,12 +2124,13 @@ def generate_hotwords(accounts):
         return
 
     source = meta["source"]
-    _write_hotwords(mapping, source, day)
+    _write_hotwords(mapping, source, day, emails)
     _save_hotwords_state(day, source, mapping)
     for n in names:
         cw, cc = len(_acc_words(mapping[n])), len(_acc_chains(mapping[n]))
+        tag = emails.get(n) or f"name={n}"
         logger.info(f"   ✅ {n:<10} {cw:>3} 条 / {cc:>2} 组链 → {HOTWORDS_DIR}/{n}.json"
-                    f"（接口 /zy-hotwords.json?name={n}）")
+                    f"（接口 /zy-hotwords.json?email={tag}）")
     if len(names) > 1:
         sets = [set(_acc_words(v)) for v in mapping.values()]
         dup = len(names) - len({frozenset(s) for s in sets})
@@ -4223,7 +4267,7 @@ def _publish_port_map(account, port, muid="", email=""):
     with _PORT_MAP_LOCK:
         _PORT_MAP[account] = {
             "port": int(port), "muid": muid or "",
-            "email": email or "", "at": now,
+            "email": (email or "").strip().lower(), "at": now,
         }
         _PORT_MAP_TEXT = json.dumps({"ts": now, "runUntil": _RUN_UNTIL_MS,
                                      "accounts": _PORT_MAP}, ensure_ascii=False)
@@ -4354,12 +4398,15 @@ def check_login(port: int, expected_email: str, navigate: bool = True,
                 # 让脚本猫知道该连哪个端口（否则多账号全串到 9222）。
                 if not marker_done and "bing.com" in (host or ""):
                     marker_done = _write_port_marker(sess, port)
-                # 端口表：页面一到 bing 域就把「账号 → 端口 → MUID」发布出去。
+                # 端口表：页面一到 bing 域就把「账号 → 端口 → MUID → 邮箱」发布出去。
                 # 主通道（脚本猫按 MUID 认领端口）靠它，比 localStorage 稳。
+                # 邮箱**以面板配置为准**：页面提取到的可能是切换账号时的残留，
+                # 一旦写错，脚本按邮箱取词就会拿到别人的词（这正是要根除的串号）。
                 if not map_done and "bing.com" in (host or ""):
                     map_done = True
                     _publish_port_map(acc_name, port, _read_bing_muid(sess),
-                                      emails[0] if emails else "")
+                                      (expected_email or "")
+                                      or (emails[0] if emails else ""))
         if any(k in host for k in LOGIN_HOSTS):
             result["reason"] = "未登录（rewards.bing.com/dashboard 跳转到登录页）"
         elif cookie_login is True or logged_in:

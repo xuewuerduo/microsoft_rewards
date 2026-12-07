@@ -9,8 +9,8 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.13** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.28 | `__version__` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.14** | 第 4 行 `// @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.29 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.7 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -464,7 +464,10 @@ JSON 写坏（少引号等）不会让任务崩，会打一行 `⚠️ AI_CONFIG
 | `DS_SEARCH_QUERY` | `今日热搜 热门话题` | 检索式 |
 | `DS_SEARCH_URL`（仅预演） | `https://api.deepseek.com/v1/tools/search` | 走镜像/代理时改这里 |
 
-脚本侧从 `http://127.0.0.1:47831/zy-hotwords.json?name=<账号>` 取自己那份；
+脚本侧从 `http://127.0.0.1:47831/zy-hotwords.json?email=<邮箱>` 取自己那份（v1.3.14 起）。
+**用邮箱而不是账号名**：账号名就是浏览器用户目录名，改目录名、面板重新配账号都会变，
+邮箱是 `BING_ACCOUNTS` 里登录比对那个，两端天然一致。没命中时才退回 `?name=<账号>`，
+再没有就给兜底池（payload 带 `"fallback": true`，脚本据此决定是纠正记录还是报警）。
 多账号的词**允许重叠，但不会完全一样**。
 
 > 搜索关键词、次数、延迟、浏览时长这些在**脚本的 UserConfig** 里配，
