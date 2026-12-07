@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.10
+// @version      1.3.11
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -3973,6 +3973,11 @@ const __scBgKeepAlive = (function() {
         },
 
 
+        /* 旧版 PC 签入：POST rewards.bing.com/api/reportactivity。
+           该接口自 2026-11 起对已登录账号也常年回 401（微软侧下线），
+           而「每日签入」这一分现在由应用通道（DAPI type=103）记账，
+           所以 doSign 正常情况下不会再走到这里；只有应用通道没拿到分才补发一次。
+           万一真是接口下线，别把它写成「失败」——它本来就没分可拿。 */
         async signPC() {
             try {
                 const res = await this.reportActivity("Gamification_DailyCheckIn", "1", "https://rewards.bing.com/");
@@ -3981,8 +3986,14 @@ const __scBgKeepAlive = (function() {
                     return Number(data.points || data.response?.activity?.p || 0);
                 }
             } catch (e) {
-                if (e.message?.includes("401")) RewardsAuto.state.pc401 = true;
-                Utils.log("🟡", `PC签入失败: ${e.message}`);
+                if (/\b(401|403)\b/.test(String(e.message))) {
+                    RewardsAuto.state.pc401 = true;
+                    /* 一天最多一行：这是接口下线，不是需要追着修的错误。 */
+                    Utils.logSilenced("💻", "PC 签入接口已下线（HTTP 401）：签到分由应用通道记账，这一项无需处理",
+                        "pcSignRetired", 24 * 60 * 60 * 1000);
+                } else {
+                    Utils.log("🟡", `PC签入失败: ${e.message}`);
+                }
             }
             return -1;
         },
@@ -4587,7 +4598,8 @@ const __scBgKeepAlive = (function() {
             const lockStat = { count: 0, points: 0, app: 0 };
             /* 只有「真问过服务端且它答了」才算读到，用来区分「今天没卡」和
                「根本没读到」——以前两者都落到「未发现卡片 → ✅ 完成」。 */
-            const sources = { getuserinfo: false, flight: false };
+            /* 只剩 earn 页这一路（getuserinfo 已下线，见下方注释）。 */
+            const sources = { flight: false };
             let sourceAnswered = false;
 
             const classify = (item, points = 0) => {
@@ -4653,70 +4665,12 @@ const __scBgKeepAlive = (function() {
                     return "open_only";
                 };
 
-                try {
-                    const userInfo = await Utils.xhr({
-                        url: `https://rewards.bing.com/api/getuserinfo?type=1&X-Requested-With=XMLHttpRequest&_=${Date.now()}`,
-                        headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/", "x-requested-with": "XMLHttpRequest" },
-                    });
-                    if (Utils.isJSON(userInfo)) {
-                        sources.getuserinfo = true;
-                        sourceAnswered = true;
-                        const data = JSON.parse(userInfo);
-                        const dashboard = data.dashboard || data;
-                        const now = new Date();
-                        const todayKeys = new Set([
-                            `${String(now.getMonth() + 1).padStart(2, "0")}/${String(now.getDate()).padStart(2, "0")}/${now.getFullYear()}`,
-                            `${now.getMonth() + 1}/${now.getDate()}/${now.getFullYear()}`
-                        ]);
-                        const normalizeDashboardCard = (item, kind) => {
-                            if (!item) return null;
-                            const offerId = item.offerId || item.offerid || item.id || item.name;
-                            const hash = item.hash || item.activityId;
-                            const title = item.title || item.name || item.description || "";
-                            const points = Number(item.points ?? item.pointProgressMax ?? item.max ?? 0);
-                            const doneMax = Number(item.pointProgressMax || 0);
-                            const doneCur = Number(item.pointProgress || 0);
-                            const isCompleted = item.isCompleted || item.complete || (doneMax > 0 && doneCur >= doneMax);
-                            if (!offerId || !hash || points <= 0 || isCompleted) return null;
-                            const skip = RewardsAuto.skipPatterns.some(p => title.toLowerCase().includes(p.toLowerCase()) || offerId.toLowerCase().includes(p.toLowerCase()));
-                            if (skip) return null;
-                            return { title, points, offerId, hash, kind: kind || inferKind(offerId, title), source: "getuserinfo", url: "https://rewards.bing.com/dashboard", destination: item.destinationUrl || "" };
-                        };
-
-                        const dailySetPromotions = dashboard.dailySetPromotions || {};
-                        for (const dateKey of todayKeys) {
-                            const dailyItems = dailySetPromotions[dateKey];
-                            if (Array.isArray(dailyItems)) {
-                                for (const item of dailyItems) {
-                                    const card = normalizeDashboardCard(item, "daily");
-                                    if (card) pushWithLock(item, card, card.points);
-                                }
-                            }
-                        }
-                        const morePromotions = dashboard.morePromotions || dashboard.promotions || [];
-                        if (Array.isArray(morePromotions)) {
-                            for (const item of morePromotions) {
-                                const card = normalizeDashboardCard(item);
-                                if (card) pushWithLock(item, card, card.points);
-                            }
-                        }
-                    }
-                } catch (e) {
-                    /* getuserinfo 现在（2026-11）对已登录账号也常年回 401，
-                       属于**已知的接口下线**，不是需要每轮提醒的故障。
-                       以前这里每轮打一行 🟡，日志里刷得满屏都是，
-                       反而掩盖了真正的问题。改成每 12 小时最多提一次。 */
-                    const noCookie = /\b(401|403)\b/.test(String(e.message));
-                    if (noCookie) {
-                        /* 只写日志、**不弹通知**：这是接口下线，不是「任务完成」，
-                           用户明确要求通知只在真的做完时出现。
-                           用静默节流：12 小时内只记一行，避免每轮刷屏。 */
-                        Utils.logSilenced("  ", "getuserinfo 已失效（401）：活动卡片改用 earn 页解析，不影响任务",
-                            "getuserinfo401", 12 * 60 * 60 * 1000);
-                    } else {
-                        Utils.log("🟡", `getuserinfo 活动解析跳过: ${e.message}`);
-                    }
-                }
+                /* 这里原本调 rewards.bing.com/api/getuserinfo 取 dailySetPromotions /
+                   morePromotions。该接口自 2026-11 起对已登录账号也常年回 401
+                   （微软侧下线，不是本脚本的鉴权问题），留着只是每天白跑一个必然
+                   失败的请求、再往日志里塞一行看着像故障的话。
+                   卡片来源已由下面的 earn 页 flight 数据 + data-offer-id/data-hash
+                   兜底覆盖，删掉不影响「今天有没有待办卡」的判断。 */
 
                 try {
                     const flightItems = this._flightItems(this._flightText(html));
@@ -4766,7 +4720,7 @@ const __scBgKeepAlive = (function() {
                 } else {
                     /* 一个数据源都没答上来：这是「读不到」，不是「做完了」。
                        不能让上层把它当完成写进 promosDate —— 那会整天不再重试。 */
-                    Utils.log("🟠", "活动卡片数据源全部不可用（getuserinfo / earn 页都没返回有效数据）：本轮无法判断是否有待办卡片，不标记为完成");
+                    Utils.log("🟠", "活动卡片数据源不可用（earn 页没返回有效数据）：本轮无法判断是否有待办卡片，不标记为完成");
                 }
             } catch (e) {
                 Utils.log("🔴", `卡片解析失败: ${e.message}`);
@@ -9584,7 +9538,15 @@ const __scBgKeepAlive = (function() {
                 }
             }
             await Utils.randomDelay(3000, 8000);
-            const pcPoint = await API.signPC();
+            /* 应用通道已经把「每日签入」这一分记上之后，旧 PC 接口那一发只剩 401。
+               正常日子里直接省掉：少一个必然失败的请求，也少一行看着像故障的日志。
+               只有应用通道没拿到分（appPoint < 0）才去补这一发。 */
+            let pcPoint = -1;
+            if (appPoint < 0) {
+                pcPoint = await API.signPC();
+            } else {
+                Utils.log("💻", "PC 签入：跳过（签到已由应用通道记账）");
+            }
             if (pcPoint >= 0) {
                 signOk = true;
                 Utils.log("💻", `PC签入成功！+${pcPoint}积分`);
@@ -9809,10 +9771,10 @@ const __scBgKeepAlive = (function() {
             if (cards.length === 0) {
                 /* 关键：区分「问过了、确实没有待办」和「根本没读到」。
                    以前这里无条件标 ✅ + 写 promosDate + 封盘，于是
-                   getuserinfo 一挂（现在它常年 401），活动卡片就永远显示完成。
+                   数据源一挂（旧 getuserinfo 常年 401），活动卡片就永远显示完成。
                    读不到时必须如实报「未知」并保留重试机会。 */
                 const src = cards.sources || {};
-                const answered = !!(src.getuserinfo || src.flight);
+                const answered = !!src.flight;
                 if (!answered) {
                     /* 同一类噪音：数据源都不可用时如实说「无法确认」，
                        但不弹通知、也不每轮刷（6 小时最多一行）。 */
