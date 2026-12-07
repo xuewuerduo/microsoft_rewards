@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.9
+// @version      1.3.10
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -11228,7 +11228,13 @@ const __scBgKeepAlive = (function() {
                     if (roundWorked) {
                         const restSlots = RoundPlan.rollRest();
                         RoundPlan.setRest(restSlots);
-                        if (restSlots > 0) {
+                        const wakeAt = Sched.nextWakeAt(Date.now());
+                        if (RoundPlan.isTail(wakeAt)) {
+                            /* 收尾时段（默认 18 点后）decide() 直接放行休息，这里排的槽根本用不上。
+                               再按休息槽算「X 分钟后开下一轮」就是错的：12-07 18:09 报「约 51 分钟后
+                               （19:00）开下一轮」，实际 18:30 就开跑了。报真实的那次唤醒。 */
+                            Utils.log("💤", `本轮结束，收尾时段：${Sched.hm(wakeAt)} 那次唤醒直接开跑（不再排休息）`);
+                        } else if (restSlots > 0) {
                             /* 说清「几点真正开跑」。休息 N 槽 = 跳过接下来 N 次唤醒，
                                而本轮往往是在某个槽中途结束的，所以从此刻到开跑是
                                「本槽剩余 + N×30 分钟」，不等于 N×30。
