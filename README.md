@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.3.12** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.23 | `__version__` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.24 | `__version__` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.6 | `__version__` |
 | 商店发布 `tools/sc_sync.py` | 1.1.6 | `__version__` |
 
@@ -304,7 +304,7 @@ DeepSeek 结果**单独记一笔**——检索式 / `count` / 窗口 / `keep` �
 4. 环境变量 `AI_CONFIG` —— 面板 / 容器用的同一套
 
 配置齐全时输出的是**完整词表**：每号正好 `words_per_account` 条（含话题链），末尾会打
-`✅ 完整：2 个账号 × 100 条 = 200 条，无重复`。如果没读到密钥，它会直接告诉你三种配法并退出，
+`✅ 完整：2 个账号 × 30 条 = 60 条，无重复`。如果没读到密钥，它会直接告诉你三种配法并退出，
 **不会静默降级成热搜兜底**——那样打出来的不是完整词表，容易被误当成「AI 就这水平」。
 
 `--no-ai` 看纯热榜效果，`--ratio 0.3` 试别的比例，`--save tmp/x.json` 存下来对比。
@@ -340,7 +340,7 @@ python tools/hotwords_probe.py --model deepseek-flash          # 只换这一轮
 | `正文=0字` + `finish=stop` | 模型返回了空串，多半是 `model` 名在该服务商不存在 | 换成文档里的模型名 |
 | 有正文但解析出 0 条 | 格式不对 | 把「正文」那行贴出来 |
 
-> **这个任务用不着推理。** 给 120 条标题、输出 80 条短词，本质是「改写 + 排版」，
+> **这个任务用不着推理。** 给 120 条标题、生成约 240 条候选短词、每个号从里面挑 30 条，本质是「改写 + 排版」，
 > `deepseek-chat` 十几秒就好。`deepseek-flash` 这类会先写一大段思考，实测 1638 token
 > 全花在思考上、正文 0 字就撞上限。
 > v1.2.11 起不再直接判死刑：请求里带 `thinking=disabled`（服务商不认就自动去掉重发），
@@ -357,11 +357,11 @@ python tools/hotwords_probe.py --model deepseek-flash          # 只换这一轮
 
 ```json
 {"api_key":"sk-xxx","base_url":"https://api.deepseek.com","model":"deepseek-chat",
- "temperature":0.95,"timeout":60,"words_per_account":100,"direct_ratio":0.2,
+ "temperature":0.95,"timeout":60,"words_per_account":30,"pool_words":240,"direct_ratio":0.2,
  "max_tokens":4000,"enable":true}
 ```
 
-**模型怎么选**：先用 `--compare` 摆出来看，别凭感觉换。给 120 条标题、输出 80 条短词，
+**模型怎么选**：先用 `--compare` 摆出来看，别凭感觉换。给 120 条标题、生成约 240 条候选短词、每个号从里面挑 30 条，
 本质是「改写 + 排版」，`deepseek-chat` 这类**非推理**模型十几秒就够、也便宜。
 `deepseek-flash` / `deepseek-reasoner` 会先写一大段思考过程（实测 1638 token 全花在思考上、
 正文 0 字就撞上限）。v1.2.11 起会自动尝试关思考：关得掉（多数中转认 `thinking=disabled`）
@@ -428,7 +428,8 @@ JSON 写坏（少引号等）不会让任务崩，会打一行 `⚠️ AI_CONFIG
 | `models` | 空 | **`AI_CONFIG` 里的字段**（不是环境变量）：数组，按顺序降级的模型链，见上面示例 |
 | `platforms` | 空 | **`AI_CONFIG` 里的字段**（不是环境变量）：平台分块数组，每块 `name`/`base_url`/`api_key`/`models`，跨平台推荐用它 |
 | `AI_BASE_URL` | `https://api.deepseek.com` | 接口地址 |
-| `AI_WORDS_PER_ACCOUNT` | `100` | 每账号生成多少条（20–200） |
+| `AI_WORDS_PER_ACCOUNT` | `30` | 每账号最终拿多少条（20–200），= 这个号一天搜几次 |
+| `AI_POOL_WORDS` | `240` | 词源池目标条数，**和每号条数分开**：每号只从池里挑自己那 30 条；`0` = 按「每号配额×号数×0.8」自动，不加下限 |
 | `AI_MAX_TOKENS` | `4000` | 单次输出上限；推理模型要往大调（最大 8192） |
 | `AI_FEED_N` | `120` | 喂给 AI 的素材条数（20–320），按平台分层抽样；调到池子上限＝不截断、全塞给它 |
 | `AI_RETRY_TOKENS` | `8192` | 撞 `finish=length` 后重试用的预算 |

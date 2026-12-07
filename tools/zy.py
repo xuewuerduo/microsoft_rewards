@@ -195,7 +195,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.23"
+__version__ = "1.2.24"
 
 import os
 import re
@@ -694,7 +694,8 @@ AI_BASE_URL = str(_ai_get(_AI_CONF, "base_url", "AI_BASE_URL", "https://api.deep
 AI_MODEL = str(_ai_get(_AI_CONF, "model", "AI_MODEL", "deepseek-chat")).strip()
 AI_TIMEOUT = _ai_get(_AI_CONF, "timeout", "AI_TIMEOUT", "60", int, lo=10)   # 生成上百条要十几秒，别设太短
 AI_TEMPERATURE = _ai_get(_AI_CONF, "temperature", "AI_TEMPERATURE", "0.95", float, lo=0.0, hi=2.0)
-AI_WORDS_PER_ACCOUNT = _ai_get(_AI_CONF, "words_per_account", "AI_WORDS_PER_ACCOUNT", "100", int, lo=20, hi=200)
+# 每账号最终拿多少条（= 这个号一天搜几次）。词表由「AI + 直采」凑满这个数。
+AI_WORDS_PER_ACCOUNT = _ai_get(_AI_CONF, "words_per_account", "AI_WORDS_PER_ACCOUNT", "30", int, lo=20, hi=200)
 # 单次输出上限。推理模型（deepseek-flash 这类）会先写一大段 thinking，
 # 预算给少了正文一个字都写不出来（实测 1638 token 全花在思考上，正文 0 字）。
 AI_MAX_TOKENS = _ai_get(_AI_CONF, "max_tokens", "AI_MAX_TOKENS", "4000", int, lo=200)
@@ -712,6 +713,12 @@ if AI_THINKING not in ("auto", "off", "on"):
 # 想「不筛选全塞」就调到 320（= 池子上限），池子本身就是全平台原始标题，
 # 只剔过下载站用语、长数字型号和超 32 字的长句。
 AI_FEED_N = _ai_get(_AI_CONF, "feed_n", "AI_FEED_N", "120", int, lo=20, hi=320)
+# 词源池目标条数（AI 一次生成多少条候选）。**和「每号多少条」分开**：
+# 每号只要 30 条时，如果池子也跟着缩到 30×号数，几个号就只能从同一小撮词里抢，
+# 两两重复能到一半。池子放大、每号只从里面挑 30，各号的词才真的不一样。
+# 0 = 按老公式自动算（每号 AI 配额 × 账号数 × 0.8），不加下限。
+# 上限 300：再大就顶破 DeepSeek 单次输出 8192（want×26 会超），生成会被截断。
+AI_POOL_WORDS = _ai_get(_AI_CONF, "pool_words", "AI_POOL_WORDS", "240", int, lo=0, hi=600)
 
 
 def _ai_provider_list(conf):
@@ -1710,7 +1717,7 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     """
     meta = {"source": "", "pool": 0, "clean": 0, "direct": 0, "direct_cand": 0,
             "direct_used": 0, "direct_words": [], "loose_words": 0, "ai_words": 0,
-            "chains": 0, "usage": {}, "error": "", "ai_dropped": 0}
+            "chains": 0, "usage": {}, "error": "", "ai_dropped": 0, "want": 0}
     if pool is None or clean_pool is None:
         pool, clean_pool = _fetch_hot_pool()
     meta["pool"], meta["clean"] = len(pool), len(clean_pool)
@@ -1719,6 +1726,9 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     n_direct = int(round(per * HOTWORD_DIRECT_RATIO)) if HOTWORD_DIRECT_RATIO > 0 else 0
     n_direct = max(0, min(n_direct, per - 10))
     n_ai = per - n_direct
+    # 所有账号合计要多少条 AI 词。以前各处的门槛都用 n_ai（单号配额），多账号时等于
+    # 只备了一个号的量，几个号只能抢同一小撮词——现在统一按总需求算。
+    total_need = max(n_ai * len(names), n_ai)
     meta["direct"] = n_direct
 
     chains, words, source = [], [], ""
@@ -1730,10 +1740,14 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     elif not pool:
         meta["error"] = "热搜池为空"
     else:
-        # 一次向模型要「所有账号合计 80%」的量：n_ai 是每号配额，×账号数 是总需求，
-        # 留 20% 余量给去重/分链损耗（分不匀时还有热搜池兜底）。per 调大后 want 同步变大，
-        # 所以 _ai_one_provider 里对 max_tokens 做了天花板保护，别被憋成 HTTP 400。
-        want = max(n_ai + 15, int(n_ai * len(names) * 0.8))
+        # 词源池：max(老公式, AI_POOL_WORDS)。
+        # 老公式 = 每号 AI 配额 × 账号数 × 0.8，账号越多池子越大；但 per 调小后它会跟着缩水
+        # （4 号 × 30 条时只剩 76 条），几个号只能抢同一小撮词，两两重复能到一半。
+        # 所以再加一道下限 AI_POOL_WORDS（默认 240）：池子够大，每号只从里面挑自己那 30 条。
+        # 上限保护在 _ai_one_provider 里，别让 want×26 顶破 8192 吃 HTTP 400。
+        auto_want = max(n_ai + 15, int(n_ai * len(names) * 0.8))
+        want = max(auto_want, AI_POOL_WORDS) if AI_POOL_WORDS > 0 else auto_want
+        meta["want"] = want
         diag = {}
         meta["ai_diag"] = diag
         try:
@@ -1754,10 +1768,11 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
             words = [w for c in chains for w in c]
             meta["usage"] = usage if isinstance(usage, dict) else {}
             source = "ai"
-            if len(words) < n_ai:
+            if len(words) < total_need:
                 # 0 条时别只说「AI 只给了 0 条」：把 finish_reason / content 长度 / 开头
                 # 一起写进 error，否则用户只能猜是模型名错、被截断、还是格式全被过滤。
-                meta["error"] = f"AI 只给了 {len(words)} 条（要 {n_ai} 条）{_ai_diag_brief(diag)}"
+                meta["error"] = (f"AI 只给了 {len(words)} 条"
+                                 f"（{len(names)} 个账号共需 {total_need} 条）{_ai_diag_brief(diag)}")
         except Exception as e:
             meta["error"] = f"AI 生成失败：{e}"
             chains, words = [], []
@@ -1768,14 +1783,12 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     # AI 不够 → 用热搜池补齐（补齐的词单条成组，脚本当独立词随机抽，不占链名额）
     # 补齐顺序也有讲究：先用筛过的短实体词 → 再用别的过筛词 → 实在不够才用全量池，
     # 否则 AI 一挂，兜底词池里就全是「XX官方回应XX」这种媒体腔，比 AI 词还假。
-    if len(words) < n_ai and pool:
+    if len(words) < total_need and pool:
         have = set(words)
-        # AI 一条都没出来（挂了/没 key）→ 直接补满 per：这时是纯热榜兜底，
-        # 没有「直采配额」能叠加，补到 n_ai 只会让词表平白少 12 条。
-        # 再多留 15% 余量：多账号按 per 各抽一遍，池子刚好 60 条时两组会抽到同一批。
-        target = per if not words else n_ai
-        if not words:
-            target = int(per * 1.15)
+        # AI 一条都没出来（挂了/没 key）→ 直接补满：这时是纯热榜兜底，没有「直采配额」
+        # 能叠加，补到 n_ai 只会让词表平白少几条。目标按「每号 per × 号数 × 1.15」算：
+        # 4 号 × 30 条只补 34 条的话，四个号还是从同一小撮里抢，词表几乎一样。
+        target = int(per * max(len(names), 1) * 1.15) if not words else total_need
         need = max(0, target - len(words))
         tier1 = [w for w in clean_pool if w not in have and _direct_ok(w)]
         taken = have | set(tier1)
@@ -2008,7 +2021,8 @@ def generate_hotwords(accounts):
         logger.warning(f"   ⚠️ {meta['error']} → 这部分改用热搜词兜底")
     if meta["ai_words"]:
         u = meta["usage"] or {}
-        logger.info(f"   🤖 AI 生成 {meta['ai_words']} 条 / {meta['chains']} 组链（{AI_MODEL_LABEL}，"
+        logger.info(f"   🤖 AI 生成 {meta['ai_words']} 条 / {meta['chains']} 组链"
+                    f"（词源目标 {meta['want']} 条，{AI_MODEL_LABEL}，"
                     f"{time.time()-t0:.1f}s，token 入 {u.get('prompt_tokens', '?')}"
                     f" / 出 {u.get('completion_tokens', '?')}）")
     if meta["direct_used"]:
