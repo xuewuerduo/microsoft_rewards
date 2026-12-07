@@ -195,7 +195,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.27"
+__version__ = "1.2.28"
 
 import os
 import re
@@ -1985,6 +1985,7 @@ def _write_hotwords(mapping, source, day):
             "source": source,
             "count": len(words),
             "chains": chains,
+            "accounts": len(mapping),          # 账号总数：脚本据此判断「兜底池是不是就是自己的」
             "generatedAt": int(time.time() * 1000),
             "data": [{"title": w} for w in words],
         }
@@ -1999,8 +2000,19 @@ def _write_hotwords(mapping, source, day):
             except Exception as e:
                 logger.warning(f"⚠️ 写搜索词文件失败 {p}: {e}")
     if mapping:
+        # 兜底池 = 第一个账号的那份。**要打标记**：否则 `/zy-hotwords.json?name=X`
+        # 没命中时，脚本拿到的是「名字写着 long 的内容」，会以为拿错了别人的词。
+        # 单账号时兜底池其实就是本账号的词，脚本看到 fallback+accounts=1 就不报警。
         first = next(iter(mapping))
-        _HOTWORDS_TEXT["_default"] = _HOTWORDS_TEXT.get(first, "")
+        src = _HOTWORDS_TEXT.get(first, "")
+        if src:
+            try:
+                d = json.loads(src)
+                d["fallback"] = True
+                d["fallbackFrom"] = first
+                _HOTWORDS_TEXT["_default"] = json.dumps(d, ensure_ascii=False, indent=2)
+            except Exception:
+                _HOTWORDS_TEXT["_default"] = src
 
 
 def _load_hotwords_into_memory(names):

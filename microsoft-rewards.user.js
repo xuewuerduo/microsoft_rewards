@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.12
+// @version      1.3.13
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -2197,6 +2197,8 @@ const __scBgKeepAlive = (function() {
                         chains: chains,
                         source: String(j.source || ""),
                         name: String(j.name || ""),
+                        fallback: j.fallback === true,
+                        accounts: Number(j.accounts || 0),
                         date: String(j.date || ""),
                     };
                 } catch (_) { /* 换下一个端口 */ }
@@ -6945,10 +6947,22 @@ const __scBgKeepAlive = (function() {
                     this.saveHotCache();
                     const want = String(cw.name || "");
                     const mineName = String(PortResolver.accountName || "");
-                    const mismatch = want && mineName && want !== mineName;
+                    /* 兜底池标记（zy.py 1.2.28 起下发）：
+                       ① fallback + 只有 1 个账号 → 兜底池就是本账号那份词，只是名字没对上
+                          （单账号时 /zy-hotwords.json?name=X 未命中会退回第一个账号的文件），
+                          不该报「拿错了别人的」；顺手把本地记错的名字纠正成服务端的。
+                       ② 多账号才是真的没拿到自己的，必须警告。 */
+                    const solo = cw.fallback === true && Number(cw.accounts || 0) === 1;
+                    const mismatch = !solo && want && mineName && want !== mineName;
+                    if (solo && want && want !== mineName) {
+                        PortResolver.accountName = want;
+                        try { GM_setValue("Config.accountName", want); } catch (_) {}
+                    }
                     Utils.log("🔥", `使用容器搜索词：${cw.words.length} 条`
                         + (Array.isArray(cw.chains) && cw.chains.length ? ` / ${cw.chains.length} 组话题链` : " / 无话题链")
-                        + `（${mismatch ? `⚠️ 没拿到本账号的，用的是 ${want} 的兜底池` : `账号 ${want || "?"}`}`
+                        + `（${solo ? `账号 ${want}（单账号，兜底池即本账号的词）`
+                            : mismatch ? `⚠️ 没拿到本账号（${mineName || "未认领"}）的，用的是 ${want} 的兜底池`
+                            : `账号 ${want || "?"}`}`
                         + `，来源 ${cw.source === "ai" ? "AI 生成" : cw.source === "hotboard" ? "热搜兜底" : (cw.source || "?")}）`);
                     return;
                 }
