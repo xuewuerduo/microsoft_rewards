@@ -195,7 +195,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 项目版本号：与根目录 microsoft-rewards.user.js 的 @version / CHANGELOG 保持一致。
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
-__version__ = "1.2.26"
+__version__ = "1.2.27"
 
 import os
 import re
@@ -706,19 +706,23 @@ AI_RETRY_TOKENS = _ai_get(_AI_CONF, "retry_tokens", "AI_RETRY_TOKENS", "8192", i
 AI_THINKING = str(_ai_get(_AI_CONF, "thinking", "AI_THINKING", "auto")).strip().lower()
 if AI_THINKING not in ("auto", "off", "on"):
     AI_THINKING = "auto"
-# 喂给 AI 的素材条数。默认 120：够覆盖当天各平台热点，prompt 又不至于太长。
+# 喂给 AI 的素材条数**下限**。实际喂多少由 want 决定：要的词多就自动多喂
+# （feed = max(AI_FEED_N, want×0.9)），避免「要 180 条词只给 120 条标题」逼模型瞎编。
+# 默认 120：单/双账号时够覆盖当天各平台热点，prompt 又不至于太长。
 # 原来 90 条是「按池子顺序切一刀」——池子打散后小平台（掘金/IT之家这类只有几行）经常
-# 整块漏掉，AI 出的词就偏成影视八卦。v1.2.23 起这 N 条由 _stratified_sample() 按平台
+# 整块漏掉，AI 出的词就偏成影视八卦。v1.2.23 起由 _stratified_sample() 按平台
 # 分层抽：每个平台先保自己的热榜头条，再按平台轮转补齐，小平台不会整块丢。
 # 想「不筛选全塞」就调到 320（= 池子上限），池子本身就是全平台原始标题，
 # 只剔过下载站用语、长数字型号和超 32 字的长句。
 AI_FEED_N = _ai_get(_AI_CONF, "feed_n", "AI_FEED_N", "120", int, lo=20, hi=320)
-# 词源池目标条数（AI 一次生成多少条候选）。**和「每号多少条」分开**：
-# 每号只要 30 条时，如果池子也跟着缩到 30×号数，几个号就只能从同一小撮词里抢，
-# 两两重复能到一半。池子放大、每号只从里面挑 30，各号的词才真的不一样。
-# 0 = 按老公式自动算（每号 AI 配额 × 账号数 × 0.8），不加下限。
-# 上限 300：再大就顶破 DeepSeek 单次输出 8192（want×26 会超），生成会被截断。
-AI_POOL_WORDS = _ai_get(_AI_CONF, "pool_words", "AI_POOL_WORDS", "240", int, lo=0, hi=600)
+# 词源冗余倍数：AI 一次要生成「每号配额 × 账号数 × 这个倍数」条候选。
+# 1.0 = 刚好够分（每号一条不多），1.4 = 每号保底之后再留 40% 供挑选/去重损耗。
+# 按账号数线性放大，而不是写死一个绝对条数——此前默认 240 条对单账号是纯浪费
+# （1 个号只用 24 条，却要求模型写 240 条，既慢又容易被截断），对 8 个号又不够。
+AI_POOL_RATIO = _ai_get(_AI_CONF, "pool_ratio", "AI_POOL_RATIO", "1.4", float, lo=1.0, hi=4.0)
+# 绝对下限（老配置兼容）。0 = 不用，完全按 pool_ratio × 账号数 自适应；
+# 非 0 时仍照旧兜一个绝对条数。想固定「每次至少生成 N 条」才需要设它。
+AI_POOL_WORDS = _ai_get(_AI_CONF, "pool_words", "AI_POOL_WORDS", "0", int, lo=0, hi=600)
 
 
 def _ai_provider_list(conf):
@@ -1494,7 +1498,10 @@ def _ai_hotwords(pool, want, diag=None, need=0):
     """
     provs = _ai_providers()
     # 分层抽：每个平台的头条必进，小平台不会因为「排在池子后半段」就整块消失。
-    sample = _stratified_sample(pool, AI_FEED_N)
+    # 素材条数也跟着产出量走：要 180 条词却只喂 120 条标题，模型就只能开始编。
+    # 所以 AI_FEED_N 是**下限**，want 大了一比一往上补（一条标题至少能改出一条词）。
+    feed = min(len(pool), max(AI_FEED_N, want))
+    sample = _stratified_sample(pool, feed)
     titles = "\n".join(f"{i}. {w}" for i, w in enumerate(sample, 1))
     prompt = _AI_PROMPT.format(want=want, titles=titles)
     goal = need if need > 0 else want
@@ -1747,13 +1754,15 @@ def _build_word_mapping(names, per, pool=None, clean_pool=None, use_ai=True):
     elif not pool:
         meta["error"] = "热搜池为空"
     else:
-        # 词源池：max(老公式, AI_POOL_WORDS)。
-        # 老公式 = 每号 AI 配额 × 账号数 × 0.8，账号越多池子越大；但 per 调小后它会跟着缩水
-        # （4 号 × 30 条时只剩 76 条），几个号只能抢同一小撮词，两两重复能到一半。
-        # 所以再加一道下限 AI_POOL_WORDS（默认 240）：池子够大，每号只从里面挑自己那 30 条。
+        # 词源池：每号配额 × 账号数 × pool_ratio —— 账号越多要得越多，每号都保底够。
+        # 1.4 倍是给去重/分链损耗留的富余：4 号各 24 条 → 要 135 条，而不是刚好 96 条
+        # （刚好够时任何一次「整链装不下」都会让某个号少几条）。
+        # 下限 n_ai+15 保证单账号也有挥洒空间，不至于「要 24 条只给 24 条、一条都挑不了」。
         # 上限保护在 _ai_one_provider 里，别让 want×26 顶破 8192 吃 HTTP 400。
-        auto_want = max(n_ai + 15, int(n_ai * len(names) * 0.8))
-        want = max(auto_want, AI_POOL_WORDS) if AI_POOL_WORDS > 0 else auto_want
+        pool_want = int(round(total_need * AI_POOL_RATIO))
+        want = max(n_ai + 15, pool_want)
+        if AI_POOL_WORDS > 0:                 # 老配置的绝对下限；0 = 不启用，纯自适应
+            want = max(want, AI_POOL_WORDS)
         meta["want"] = want
         diag = {}
         meta["ai_diag"] = diag

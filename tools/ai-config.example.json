@@ -21,10 +21,10 @@
   "temperature": 0.95,
   "timeout": 60,
   "words_per_account": 30,
-  "pool_words": 240,
+  "pool_ratio": 1.4,
   "feed_n": 120,
   "enable": true,
 
   "_注意": "base_url 只写到 /v1，脚本自己拼 /chat/completions；模型名要用平台文档里的叫法。platforms 和 models 二选一即可，都不配就是单条，行为和最早版本一样。",
-  "_注意2": "words_per_account = 每账号最终拿多少条（默认 30）；pool_words = 词源池目标条数（默认 240），每号只从池里挑自己那 30 条，池子放大词才不撞；feed_n = 喂给模型的素材条数（默认 120，按平台分层抽样）。这三个值一旦写进 AI_CONFIG，就盖过脚本内置默认值。"
+  "_注意2": "words_per_account = 每账号最终拿多少条（默认 30）；pool_ratio = 词源冗余倍数（默认 1.4），AI 要生成「每号配额 × 账号数 × 1.4」条候选，账号越多要得越多、每号保底够；feed_n = 喂给模型的素材条数下限（默认 120，按平台分层抽样，要的词多时自动一比一往上补）。这三个值一旦写进 AI_CONFIG，就盖过脚本内置默认值。"
 }
