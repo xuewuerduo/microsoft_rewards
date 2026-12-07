@@ -1,3 +1,6 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# @version 1.1.7   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """sc_sync.py —— 仓库 push 后把脚本文件同步到脚本猫商店 #6006
 
 两条用法：
@@ -9,7 +12,8 @@
 """
 
 # 项目版本号：与 microsoft-rewards.user.js @version / zy.py 保持一致，便于核对。
-__version__ = "1.1.6"
+# 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
+__version__ = "1.1.7"
 
 import argparse
 import json

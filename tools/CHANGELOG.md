@@ -15,6 +15,78 @@
 
 ---
 
+## v1.2.30 · 2026-12-07（仅 zy.py / sc_deploy.py / sc_sync.py：版本号提到文件第 3 行）
+
+> `tools/zy.py` 1.2.29 → **1.2.30**（6863 行 / `1621559e`，纯 LF）
+> `tools/sc_deploy.py` 1.1.7 → **1.1.8**（2770 行 / `e5ee2e90`，纯 LF）
+> `tools/sc_sync.py` 1.1.6 → **1.1.7**（200 行 / `2b9f6eb1`，纯 LF）
+> 脚本本体没动，仍 **1.3.16**；`version_sync.py` 是工具脚本、没有版本号。
+
+### 改了什么
+
+三个 py 文件的第一屏多了同一行，位置固定在第 3 行（紧跟 shebang / 编码声明）：
+
+```
+# @version 1.2.30   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+```
+
+`sc_sync.py` 原来连 shebang 都没有，这次一并补齐，三个文件的头部版式现在一致。
+
+**`__version__` 仍是唯一的版本来源**，位置没动（`zy.py` 里还在第 198 行）。第一屏这行只是
+「搬到门口」的展示行，由 `tools/version_sync.py` 按 `__version__` 自动对齐 —— 所以不会出现
+「文件头写 1.2.30、实际跑的是 1.2.29」这种两处各写一个号的漂移。
+
+`version_sync.py` 相应扩了职责：
+
+- `--write`（默认行为，pre-commit 钩子调的就是它）：README 版本表 + 三个 py 的 `# @version` 一起对齐，
+  对齐后自动 `git add` 这几个文件；
+- `--check`：任一处不一致就退出码 1，并原话打印差在哪，例如
+  ``❌ tools/zy.py：文件头写 9.9.9，__version__ 是 1.2.30``；
+- 这一行被手删了也能自己插回第 3 行，不会静默缺失。
+
+README 也跟着改了说人话：版本表「版本号定义在」那列从含糊的「文件头 `__version__`」变成
+「第 3 行 `# @version`」（行号是动态算的，不写死），并在下面补了一条一次抓全四个文件的命令。
+
+### 为什么改
+
+`zy.py` 有 6800 多行，`__version__` 原本在第 198 行。上传到容器、核对指纹时打开文件第一屏看不到版本，
+得先搜一次才知道传的是哪份。脚本本体（`user.js`）一直是第 4 行 `// @version`，三个 py 不统一，
+发版时容易漏改、上传后也难肉眼比对。
+
+### 影响哪些文件
+
+| 文件 | 版本 | 行数 | MD5 前 8 位 |
+| --- | --- | --- | --- |
+| `tools/zy.py` | 1.2.30 | 6863 | `1621559e` |
+| `tools/sc_deploy.py` | 1.1.8 | 2770 | `e5ee2e90` |
+| `tools/sc_sync.py` | 1.1.7 | 200 | `2b9f6eb1` |
+| `tools/version_sync.py` | —（工具脚本） | 283 | `7145bc07` |
+| `README.md` | — | 642 | `caf81fb9` |
+
+### 怎么验证
+
+```
+python tools/version_sync.py --check
+```
+
+正常输出两行：
+
+```
+✅ 各 py 文件头 `# @version` 与 `__version__` 一致：tools/zy.py v1.2.30、tools/sc_deploy.py v1.1.8、tools/sc_sync.py v1.1.7
+✅ README 版本表已是最新：脚本 v1.3.16
+```
+
+一行抓全四个文件的版本（今后核对上传件就用这个）：
+
+```
+grep -m1 -E '@version' microsoft-rewards.user.js tools/*.py
+```
+
+容器侧行为完全不变：`python3 zy.py --version` 仍打印 `zy.py 1.2.30`，
+日志首行 `🚀 微软积分任务 zy.py v1.2.30 启动` 照旧。
+
+---
+
 ## v1.3.16 · 2026-12-07（仅脚本本体：取词彻底只走邮箱，删掉 `?name=` 退路）
 
 > `microsoft-rewards.user.js` 1.3.15 → **1.3.16**（12504 行 / `4a7b88cf`，纯 LF）
