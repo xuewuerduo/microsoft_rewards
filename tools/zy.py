@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.30   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.32   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -45,6 +45,12 @@
 可选 ACCOUNT_STAGGER_SPREAD_MIN  账号开机时刻散布窗口分钟（默认 180=3 小时）：
                           5 个账号的时刻一次性摇好、全压在「起点 ~ 起点+该值」内，
                           再各自按时刻启动（不是串行等前一个跑完）；0=铺满整个可用窗口。
+可选 ACCOUNT_STAGGER_MIN_GAP_SEC  相邻账号开机时刻的最小间隔秒数（默认 240=4 分钟）：
+                          启动流程是串行的（等时刻 → 启浏览器 → 部署脚本猫 → 查登录），
+                          一台账号从开机到处理完实测 40~70 秒（登录检查超时要 90 秒），
+                          所以摇完号会强制把各账号时刻拉开这个间隔，排在后面的账号
+                          才不会「自己的时刻到了、前一台还没处理完」而被拖后甚至整段跳过。
+                          设 0 = 不强制（回到各账号独立摇号，间隔可能只有几十秒）。
 可选 RUN_WINDOW_MISSED 不在时段内时：auto（默认）只要离收工还够 RUN_MIN_SECONDS 就启动
                           （窗口过完也跑，绝不跨天死等）；wait 等到下一段（含跨天）；skip 直接结束
 可选 RUN_LATE_EXTEND   启动偏晚时是否「跑完再结束」（默认 1=开启）：
@@ -197,7 +203,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.30"
+__version__ = "1.2.32"
 
 import os
 import re
@@ -339,6 +345,12 @@ ACCOUNT_STAGGER_BEFORE_HHMM = os.getenv("ACCOUNT_STAGGER_BEFORE_HHMM", "14:00").
 # 注意这不是「每个账号间隔 3 小时」—— 5 个时刻是在同一段内各自随机分配的。
 # 0 = 不压缩，用整个 [lo, hi] 区间散布（窗口很长时最后账号会很晚才起）。
 ACCOUNT_STAGGER_SPREAD_MIN = int(os.getenv("ACCOUNT_STAGGER_SPREAD_MIN", "180"))
+# 相邻账号开机时刻的最小间隔（秒，默认 240=4 分钟）：
+#   启动流程是串行的（等时刻 → 启浏览器 → 部署脚本猫 → 查登录），一台账号从开机到
+#   处理完要 40~70 秒（登录检查超时 90 秒）。摇完号强制拉开这个间隔，排在后面的账号
+#   才不会被前一台的流水线拖后（1.2.30 实测：dehongliu 12:27 被 long 12:31 的等待整段跳过）。
+#   0 = 不强制（各账号独立摇号，间隔可能只有几十秒）。
+ACCOUNT_STAGGER_MIN_GAP_SEC = int(os.getenv("ACCOUNT_STAGGER_MIN_GAP_SEC", "240"))
 # 任务计划文件（供「脚本猫」读取：开机时刻 + 收工时刻，它在区间内二次随机执行）
 RUN_PLAN_FILES = ["/app/data/zy-run-plan.json", "/usr/share/novnc/zy-run-plan.json"]
 # 计划读取接口的候选端口：用与 noVNC/GUI 不同的独立端口，彻底避开 8080 上的
@@ -4289,10 +4301,17 @@ def _publish_port_map(account, port, muid="", email=""):
     logger.info(f"  🗺️ 端口表已发布：{account} → CDP {port}（MUID {short}）")
 
 
-def _prepublish_port_map(accounts, timeout: float = 30.0, quiet: bool = False):
+def _prepublish_port_map(accounts, timeout: float = 30.0, quiet: bool = False,
+                         ports=None):
     """浏览器都拉起来后，**一次性把全部账号**的「端口 + MUID」发布进端口表。
 
     quiet=True：账号独立启动时每账号单独调用，不打印批量汇总那行（各账号自己会打）。
+
+    ports={账号名: 端口}：账号独立启动时按【单个账号】调用，传进来的列表只有 1 项，
+    若还按列表下标算端口就永远是 CDP_BASE_PORT（9222）——那是第一个账号的浏览器，
+    发布出去等于把本账号的 MUID 写成别人的、端口写成别人的 → 脚本猫认领失败回退
+    9222 → 串号（1.2.30 实测：user-dehongliu → CDP 9222（MUID 084D0959…），而它自己
+    是 9223/263C9B09）。所以逐账号调用必须由调用方把真实端口传进来。
 
     为什么要批量预发布：以前端口表是夹在 check_login 里的 —— 页面导航到
     bing 域才发布，而且账号是串行处理的，第 4 个账号要等前 3 个各导航一次才轮到。
@@ -4306,7 +4325,8 @@ def _prepublish_port_map(accounts, timeout: float = 30.0, quiet: bool = False):
     """
     targets = []
     for i, acc in enumerate(accounts):
-        port = CDP_BASE_PORT + i if CDP_BASE_PORT else 0
+        # 端口优先取调用方给的真实端口（逐账号调用时必须），否则按配置下标算（批量模式）
+        port = (ports or {}).get(acc["name"]) or (CDP_BASE_PORT + i if CDP_BASE_PORT else 0)
         if not port:
             continue
         user_dir = os.path.join(CHROME_USER_DATA_BASE, f"user-{acc['name']}")
@@ -5600,6 +5620,59 @@ def _pick_start_at(lo: datetime, hi: datetime, account: str = "") -> datetime:
     return t
 
 
+def _plan_stagger_starts(raw: dict, order, lo: datetime, hi: datetime, gap_sec: int):
+    """把各账号摇出来的开机时刻整理成「相邻间隔 ≥ gap_sec」的时刻表。
+
+    为什么必须拉开间隔：启动流程是**串行**的（等本账号时刻 → 启浏览器 → 部署脚本猫
+    → 查登录），一台账号从开机到处理完实测 40~70 秒（登录检查超时 90 秒）。两台账号
+    的时刻若落在这段时间里，后一台只能等前一台整条流水线跑完才启动 —— 它的计划时刻
+    等于作废。1.2.30 实测就是：dehongliu 12:27、long 12:31，long 排在配置第一位，
+    主线程从 11:43 一直等到 12:31，dehongliu 的 12:27 被整段跳过，实际 12:31:40 才起。
+
+    所以：摇号之后按时间升序排好，逐个保证「不早于前一个 + gap_sec」；整段超出 hi 时
+    整体往前挪（不早于 lo），保证每台都还有自己的时刻可用。
+
+    raw: {账号名: 摇出的时刻}；order: 按 raw 升序排好的账号 dict 列表。
+    返回 (acct_starts, gap_used, pushed, tight)：
+      acct_starts  name -> datetime（已拉开间隔）
+      gap_used     实际采用的间隔秒数（窗口装不下时会自动压小）
+      pushed       [(name, 原时刻, 新时刻)]，供日志标出被调整过的账号
+      tight        True = 窗口太窄，间隔已被压到理论极限，仍可能挤在一起
+    """
+    names = [a["name"] for a in order]
+    n = len(names)
+    if n < 2 or gap_sec <= 0:
+        return {a["name"]: raw[a["name"]] for a in order}, 0, [], False
+
+    span = max(0.0, (hi - lo).total_seconds())
+    gap_used = float(gap_sec)
+    tight = False
+    if span and gap_used * (n - 1) > span:
+        gap_used = span / (n - 1)     # 窗口装不下：压到能装下的最大间隔
+        tight = True
+
+    out = {}
+    prev = None
+    for nm in names:
+        t = raw[nm]
+        if prev is not None and (t - prev).total_seconds() < gap_used:
+            t = prev + timedelta(seconds=gap_used)
+        out[nm] = t
+        prev = t
+
+    # 整段被推得超过 hi：整体往前挪，但不早于 lo（保留每台账号的时刻）
+    overflow = (out[names[-1]] - hi).total_seconds()
+    if overflow > 0:
+        shift = min(overflow, max(0.0, (out[names[0]] - lo).total_seconds()))
+        if shift > 0:
+            out = {k: v - timedelta(seconds=shift) for k, v in out.items()}
+        if shift < overflow:
+            tight = True              # 挪不动了：最后几台会挤在 hi 附近
+
+    pushed = [(nm, raw[nm], out[nm]) for nm in names if out[nm] != raw[nm]]
+    return out, gap_used, pushed, tight
+
+
 def _wait_until_dt(target: datetime, label: str = ""):
     """阻塞等到 target 时刻；分段睡以便面板 SIGTERM 能及时中断，等待期间打心跳。
 
@@ -5810,13 +5883,13 @@ def wait_for_run_window(run_seconds: int = 0):
                      if ACCOUNT_STAGGER_SPREAD_MIN > 0 else hi)
         when = "全天启用账号独立启动" if stagger_cut is None \
             else f"拉起 {now:%H:%M} 早于 {ACCOUNT_STAGGER_BEFORE_HHMM}"
-        logger.info(f"⏰ 运行时段 {label}，{when} → 账号独立启动：5 个账号开机时刻一把摇好，"
+        logger.info(f"⏰ 运行时段 {label}，{when} → 账号独立启动：各账号开机时刻一把摇好，"
                     f"集中在 {lo:%H:%M}~{spread_hi:%H:%M} 内分别随机（到点各启各的浏览器）")
         return _finish(lo, label, bounds=(lo, hi))
     if ACCOUNT_STAGGER_START and hi > lo and stagger_cut is not None \
             and now_min_local >= stagger_cut:
         logger.info(f"⏰ 运行时段 {label}，拉起 {now:%H:%M} 已到/晚于 {ACCOUNT_STAGGER_BEFORE_HHMM}"
-                    f" → 五个账号一起启动（任务顺序仍由脚本 🎲 随机，本脚本不干预）")
+                    f" → 各账号一起启动（任务顺序仍由脚本 🎲 随机，本脚本不干预）")
     if not RUN_START_RANDOM or hi <= lo:
         start_at = lo
         if start_at > now:
@@ -6152,11 +6225,26 @@ def main():
         # 可选散布上限：把区间压到开局后的一段，避免窗口很长时末位账号拖到很晚
         if ACCOUNT_STAGGER_SPREAD_MIN > 0:
             shi = min(shi, slo + timedelta(minutes=ACCOUNT_STAGGER_SPREAD_MIN))
-        for acc in accounts:
-            acct_starts[acc["name"]] = _pick_start_at(slo, shi, account=acc["name"])
+        raw = {acc["name"]: _pick_start_at(slo, shi, account=acc["name"]) for acc in accounts}
+        order = sorted(accounts, key=lambda a: raw[a["name"]])
+        acct_starts, _gap, _pushed, _tight = _plan_stagger_starts(
+            raw, order, slo, shi, ACCOUNT_STAGGER_MIN_GAP_SEC)
         logger.info("🗓️ 账号独立启动时刻表（各账号到点各自启动浏览器，互不影响）：")
+        _pushed_names = {p[0] for p in _pushed}
         for _n in sorted(acct_starts, key=lambda k: acct_starts[k]):
-            logger.info(f"   🕘 {_n:<10} {acct_starts[_n]:%H:%M}")
+            _mark = ""
+            if _n in _pushed_names:
+                _old = next(p[1] for p in _pushed if p[0] == _n)
+                _mark = f"   ← 与上一台撞车，从 {_old:%H:%M:%S} 拉开"
+            logger.info(f"   🕘 {_n:<10} {acct_starts[_n]:%H:%M:%S}{_mark}")
+        if ACCOUNT_STAGGER_MIN_GAP_SEC > 0:
+            logger.info(f"   ⏱ 相邻账号间隔 ≥ {int(_gap)} 秒（{_fmt_dur(_gap)}）"
+                        f"（单台启动+部署+查登录实测 40~90 秒，所以不会被前一台拖后）")
+        if _tight:
+            logger.warning(f"   ⚠️ 可用窗口只有 {_fmt_dur((shi - slo).total_seconds())}，"
+                           f"装不下 {len(accounts)} 个账号 × {_fmt_dur(ACCOUNT_STAGGER_MIN_GAP_SEC)}，"
+                           f"间隔已压到 {_fmt_dur(_gap)}：紧挨的账号可能仍会稍晚"
+                           f"（可调小 ACCOUNT_STAGGER_SPREAD_MIN 或加宽 RUN_WINDOW 缓解）")
         # 计划文件里的开机时刻仍写最早账号的时刻，供排查；脚本不读它
         plan["start_at"] = min(acct_starts.values())
 
@@ -6214,7 +6302,16 @@ def main():
     # 逐个账号：启动浏览器（已预启动则沿用） → 登录检查
     browsers = []  # (name, user_dir, pid, port, login_result)
     need_login = []  # (name, user_dir, port, email) 未登录、需桌面手动登录的账号
-    for i, acc in enumerate(accounts):
+    # 遍历顺序 = 开机时刻升序（端口仍按账号在配置里的原始下标算，排序不改端口）。
+    # 为什么要排序：这里的等待是串行的 —— 排在前面的账号会把主线程一直卡到它自己的
+    # 开机时刻，后面「更早到点」的账号只能排在它整条流水线之后，等于计划时刻作废。
+    # 1.2.30 实测：dehongliu 12:27、long 12:31，配置里 long 在前 →
+    # 主线程从 11:43 一直等到 12:31，long 跑完（12:31:40）才轮到 dehongliu，
+    # 它 12:27 的计划时刻从未生效，实际晚了 4 分 40 秒。
+    _iter_accs = list(enumerate(accounts))
+    if acct_starts:
+        _iter_accs.sort(key=lambda it: acct_starts.get(it[1]["name"]) or datetime.max)
+    for i, acc in _iter_accs:
         name = acc["name"]
         user_dir = os.path.join(CHROME_USER_DATA_BASE, f"user-{name}")
         port = CDP_BASE_PORT + i if CDP_BASE_PORT else 0
@@ -6224,7 +6321,7 @@ def main():
         # 早到点的账号先起来干活，晚的继续等，彼此完全错开。
         if acct_starts.get(name):
             _wait_until_dt(acct_starts[name], f"账号 {name}")
-            logger.info(f"⏰ 账号 {name} 到达独立开机时刻 {acct_starts[name]:%H:%M}，开始启动浏览器")
+            logger.info(f"⏰ 账号 {name} 到达独立开机时刻 {acct_starts[name]:%H:%M:%S}，开始启动浏览器")
 
         pid = get_running_pid(user_dir)
         if pid and HEADLESS_MODE == "gui":
@@ -6358,7 +6455,7 @@ def main():
         # 只读本地 cookie 不导航，几秒出结果；check_login 到 bing 域后还会再兜底发一次。
         if acct_starts.get(name) and port:
             try:
-                _prepublish_port_map([acc], quiet=True)
+                _prepublish_port_map([acc], quiet=True, ports={name: port})
             except Exception as e:
                 logger.warning(f"  ⚠️ 账号 {name} 端口表发布失败（登录检查会兜底补发）: {e}")
 

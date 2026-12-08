@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.3.16** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.30 | 第 3 行 `# @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.32 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.8 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
 
@@ -145,7 +145,8 @@
 | `BING_RUN_SECONDS` | `0` | 已弃用，配了也会被收工时间覆盖 |
 | `ACCOUNT_STAGGER_START` | `1` | 多账号错峰启动（拉起后各自摇开机时刻） |
 | `ACCOUNT_STAGGER_BEFORE_HHMM` | `14:00` | 超过这个点拉起就不再错峰，全部一起开 |
-| `ACCOUNT_STAGGER_SPREAD_MIN` | `180` | 错峰散布窗口 |
+| `ACCOUNT_STAGGER_SPREAD_MIN` | `180` | 错峰散布窗口（分钟） |
+| `ACCOUNT_STAGGER_MIN_GAP_SEC` | `240` | 相邻账号开机时刻的最小间隔（秒）；启动流程串行，一台要 40~90 秒，拉开间隔才不会被前一台拖后，`0`=不强制 |
 | `SC_CLOSE_ON_DONE` | `1` | 全部完成即关浏览器 |
 | `SC_IDLE_CLOSE_MIN` | `0` | 零输出止损：N 分钟报不出完成的账号直接关（0=关） |
 | `SC_STUCK_READS` | `3` | 进度连续 N 轮没变化判定停滞并关（0=关） |
