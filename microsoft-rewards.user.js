@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.17
+// @version      1.3.18
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -10536,21 +10536,22 @@ const __scBgKeepAlive = (function() {
            搜索和阅读是仅有的两项「上报被受理 ≠ 到账」的任务：IsAuthenticated=false、
            服务端限流、词被拒，都能让一整轮白做，而配额数字一动不动。
            这里按轮记账：本轮真做过（份额 > 0）、又没做满、进度一点没涨 → 记一次；
-           连续 3 次推一条通知（同一项 6 小时内只推一次）；进度涨了或做满就清零。
+           连续 N 次推一条通知（同一项 6 小时内只推一次）；进度涨了或做满就清零。
+           阈值按项分开：搜索 2 轮、阅读 3 轮（搜索每轮次数多，两轮不动基本就是没记账）。
            读数存 GM，跨轮、跨浏览器重启都在，按天重置。
 
            ⚠ 只统计「真的动了手」的轮：份额掷到 0、任务已关闭、已经做满的轮一律不计，
            否则一晚上能凑出好几次假警。 */
         _watchNoGain(pcProg, pcMax, readProg, readMax, pcShare, readShare) {
-            const NO_GAIN_ROUNDS = 3;
             const day = Utils.getTodayStr();
             const items = [
                 { key: "search", label: "搜索", prog: Number(pcProg) || 0, max: Number(pcMax) || 0,
-                  share: Number(pcShare) || 0, on: !!Utils.taskOn("Tasks.search") },
+                  share: Number(pcShare) || 0, rounds: 2, on: !!Utils.taskOn("Tasks.search") },
                 { key: "read", label: "阅读", prog: Number(readProg) || 0, max: Number(readMax) || 0,
-                  share: Number(readShare) || 0, on: !!Utils.taskOn("Tasks.read") },
+                  share: Number(readShare) || 0, rounds: 3, on: !!Utils.taskOn("Tasks.read") },
             ];
             for (const it of items) {
+                const need = Number(it.rounds) || 3;
                 if (!it.on) continue;
                 const storeKey = `Notice.nogain.${it.key}`;
                 let rec = null;
@@ -10575,8 +10576,8 @@ const __scBgKeepAlive = (function() {
                 }
                 const streak = (Number(rec.streak) || 0) + 1;
                 try { GM_setValue(storeKey, { day, prog: it.prog, streak }); } catch (_) {}
-                if (streak < NO_GAIN_ROUNDS) {
-                    Utils.log("🟠", `${it.label}本轮没涨分（${it.prog}/${it.max}），已连续 ${streak}/${NO_GAIN_ROUNDS} 轮`);
+                if (streak < need) {
+                    Utils.log("🟠", `${it.label}本轮没涨分（${it.prog}/${it.max}），已连续 ${streak}/${need} 轮`);
                     continue;
                 }
                 Utils.notifyAnomaly("🟠",
