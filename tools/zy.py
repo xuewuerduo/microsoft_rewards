@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.32   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.33   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -203,7 +203,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.32"
+__version__ = "1.2.33"
 
 import os
 import re
@@ -480,6 +480,7 @@ GUI_READY_TIMEOUT = int(os.getenv("GUI_READY_TIMEOUT", "45"))  # 等待 GUI 浏�
 GUI_AUTOSTART_WAIT = int(os.getenv("GUI_AUTOSTART_WAIT", "12"))        # 留给桌面 autostart 自己拉窗口的秒数
 GUI_X11_RETRY_TIMEOUT = int(os.getenv("GUI_X11_RETRY_TIMEOUT", "20"))  # Wayland 无窗口且存在 DISPLAY 时换 X11 重试的秒数
 _TERMINATED = False             # 收到 SIGTERM（面板停止任务）置 True，强制走 finally 清理浏览器
+_INIT_MODE_ACTIVE = False       # BING_INIT_ACCOUNTS 模式：收尾时保留浏览器与桌面，不做兜底清理
 DESKTOP_LOGIN_WAIT = int(os.getenv("DESKTOP_LOGIN_WAIT", "0"))  # 等待用户手动登录的最长秒数；0=不设超时，一直等到登录成功
 DESKTOP_LOGIN_POLL = 5          # 登录状态轮询间隔（秒）
 
@@ -6106,6 +6107,190 @@ def write_run_plan(plan: dict, run_seconds: int):
     _verify_plan_http(port)
 
 
+# ==============================
+# 🧪 账号初始化模式（BING_INIT_ACCOUNTS）
+#    新机 / 新账号第一次上线用：只把「浏览器 + 脚本猫扩展 + 签到脚本 + Cookie 授权 +
+#    微软账号登录」这一套准备好，**不写任务计划、不生成搜索词、不跑签到**。
+#    处理完浏览器保持运行，方便接着去 noVNC 里核对；任务到此结束。
+#      BING_INIT_ACCOUNTS=all                 全部账号
+#      BING_INIT_ACCOUNTS=long                只处理 long
+#      BING_INIT_ACCOUNTS=long,dehongliu      指定几个（目录名或邮箱都行，逗号/空格分隔）
+#    不设这个变量 = 原来的正常签到流程，行为完全不变。
+# ==============================
+INIT_LOGIN_WAIT_DEFAULT = 1800   # 等手动登录的默认上限（秒）；DESKTOP_LOGIN_WAIT>0 时以它为准
+
+
+def _parse_init_accounts():
+    """读 BING_INIT_ACCOUNTS。返回 None=不启用该模式；否则返回选中的账号字符串列表。"""
+    raw = str(get_env("BING_INIT_ACCOUNTS", "") or "").strip()
+    if not raw:
+        return None
+    return [p for p in re.split(r"[,，;；\s]+", raw) if p] or ["all"]
+
+
+def run_account_init(sel, accounts) -> int:
+    """账号初始化：按名单拉起浏览器 → 扩展/脚本/授权 → 登录检查（未登录就停下来等人）。
+
+    与正常任务的区别只有三点：
+      1. 只处理名单里的账号，其余账号连浏览器都不起；
+      2. 不写 /app/data/zy-run-plan.json、不生成搜索词、不进「等待脚本猫跑完」的循环；
+      3. 结束时**不关浏览器、不停桌面**（方便人接着去 noVNC 核对）。
+    """
+    logger.info("=" * 64)
+    logger.info("🧪 账号初始化模式（BING_INIT_ACCOUNTS）：只做准备，不跑签到")
+    logger.info(f"   名单 = {', '.join(sel)}")
+
+    # 收尾兜底清理（入口 finally 里关全部浏览器 + 拆桌面）必须让开，
+    # 否则「保持运行」活不过 main() 返回的那一刻。
+    global _INIT_MODE_ACTIVE
+    _INIT_MODE_ACTIVE = True
+
+    want = [s.strip().lower() for s in sel if str(s).strip()]
+    pick_all = any(s in ("all", "*", "1", "true", "yes") for s in want)
+
+    def _hit(acc, key):
+        return acc["name"].lower() == key or (acc.get("email") or "").lower() == key
+
+    if pick_all:
+        picked = list(enumerate(accounts))
+    else:
+        picked = []
+        for i, acc in enumerate(accounts):
+            if any(_hit(acc, s) for s in want):
+                picked.append((i, acc))
+        miss = [s for s in want if not any(_hit(acc, s) for acc in accounts)]
+        if miss:
+            avail = "、".join(f"{a['name']}（{a.get('email', '')}）" for a in accounts)
+            logger.error(f"❌ BING_INIT_ACCOUNTS 里有不存在的账号：{', '.join(miss)}")
+            logger.error(f"   当前配置的账号：{avail}")
+            return 2
+    if not picked:
+        logger.error("❌ BING_INIT_ACCOUNTS 没匹配到任何账号")
+        return 2
+    if not CDP_BASE_PORT:
+        logger.error("❌ CDP_BASE_PORT=0：初始化模式必须走 CDP，无法继续")
+        return 2
+
+    logger.info(f"👥 本次只处理 {len(picked)}/{len(accounts)} 个账号："
+                + "、".join(a["name"] for _, a in picked))
+
+    # 端口一律按账号在 BING_ACCOUNTS 里的**原始下标**算，不能按筛选后的下标重排
+    items = []
+    for i, acc in picked:
+        name = acc["name"]
+        user_dir = os.path.join(CHROME_USER_DATA_BASE, f"user-{name}")
+        Path(user_dir).mkdir(parents=True, exist_ok=True)
+        items.append({"acc": acc, "name": name, "user_dir": user_dir,
+                      "port": CDP_BASE_PORT + i, "pid": None, "deploy": False, "login": None})
+
+    # ① 并发拉起浏览器（无头；要人工登录时下面再换 GUI）
+    def _launch(it):
+        try:
+            pid = get_running_pid(it["user_dir"])
+            if pid:
+                it["pid"] = pid
+                it["kept"] = True
+                return
+            it["pid"] = launch_chrome(it["user_dir"], it["port"], headless=True).pid
+        except Exception as e:
+            it["error"] = str(e)
+
+    logger.info(f"🚀 拉起 {len(items)} 个账号的浏览器（并发）...")
+    ths = [threading.Thread(target=_launch, args=(it,), daemon=True) for it in items]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    for it in items:
+        if not it["pid"]:
+            logger.error(f"  ❌ {it['name']} 浏览器启动失败：{it.get('error') or '未知原因'}")
+            continue
+        wait_browser_ready(it["user_dir"], it["port"])
+        logger.info(f"  ✅ {it['name']} 浏览器就绪（PID={it['pid']}，CDP {it['port']}"
+                    f"{'，沿用已在运行的' if it.get('kept') else ''}）")
+
+    # ② 逐账号：扩展 + 脚本（装/更新/启用/静默更新）+ Cookie 授权 + 登录检查
+    for it in items:
+        if not it["pid"]:
+            continue
+        name, user_dir, port, email = it["name"], it["user_dir"], it["port"], it["acc"].get("email") or ""
+        try:
+            it["deploy"] = _ensure_script_deploy(name, user_dir, port)
+        except Exception as e:
+            logger.warning(f"  ⚠️ {name} 脚本猫部署异常：{e}")
+        if it["deploy"]:
+            try:
+                _ensure_script_latest(name, port, user_dir)
+            except Exception as e:
+                logger.warning(f"  ⚠️ {name} 脚本版本校准异常：{e}")
+        try:
+            _prepublish_port_map([it["acc"]], quiet=True, ports={name: port})
+        except Exception as e:
+            logger.warning(f"  ⚠️ {name} 端口表发布失败：{e}")
+        logger.info(f"🔐 检查账号 {name} ({email}) 的登录状态...")
+        res = check_login(port, email, user_dir=user_dir)
+        it["login"] = res
+        if res.get("ok") and res.get("matched") is not False:
+            logger.info(f"  ✅ {res.get('reason')}")
+        else:
+            logger.warning(f"  ⚠️ {res.get('reason')}")
+
+    # ③ 未登录的账号：换 GUI 桌面，停下来等人登录（这是本模式的重点，不是告警了事）
+    pend = [it for it in items
+            if it["pid"] and not ((it["login"] or {}).get("ok")
+                                  and (it["login"] or {}).get("matched") is not False)]
+    if pend and not DESKTOP_ENABLE:
+        logger.warning("⚠️ DESKTOP_ENABLE=0：没有桌面可手动登录，以下账号保持未登录："
+                       + "、".join(it["name"] for it in pend))
+    elif pend:
+        logger.info(f"🖥️ {len(pend)} 个账号未登录，换桌面等待手动登录："
+                    + "、".join(it["name"] for it in pend))
+        for it in pend:
+            try:
+                close_browser(it["user_dir"], it["port"])
+            except Exception as e:
+                logger.warning(f"  ⚠️ 关闭 {it['name']} 无头实例失败（继续）: {e}")
+            time.sleep(1)
+        if start_multi_desktop_for_login([(it["name"], it["user_dir"], it["port"]) for it in pend]):
+            for it in pend:
+                threading.Thread(target=_gui_title_watch, args=(it["name"], it["port"]),
+                                 name=f"title-{it['name']}", daemon=True).start()
+            wait_sec = DESKTOP_LOGIN_WAIT if DESKTOP_LOGIN_WAIT > 0 else INIT_LOGIN_WAIT_DEFAULT
+
+            def _wait_one(it):
+                it["login"] = wait_login_done(it["port"], it["acc"].get("email") or "",
+                                              timeout=wait_sec, user_dir=it["user_dir"])
+
+            logger.info(f"⏳ 最多等待 {_fmt_dur(wait_sec)} 手动登录；登录成功的浏览器会保持运行")
+            ths = [threading.Thread(target=_wait_one, args=(it,), daemon=True) for it in pend]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join()
+        else:
+            logger.warning("⚠️ 桌面拉起失败，无法等待手动登录；请检查 DESKTOP_ENABLE / 镜像桌面组件")
+
+    # ④ 汇总
+    logger.info("=" * 64)
+    logger.info("📋 账号初始化结果：")
+    all_ok = True
+    for it in items:
+        lg = it["login"] or {}
+        logged = bool(lg.get("ok")) and lg.get("matched") is not False
+        ok = bool(it["pid"]) and bool(it["deploy"]) and logged
+        all_ok = all_ok and ok
+        detail = (f"✅ {lg.get('current_email') or it['acc'].get('email')}" if logged
+                  else f"❌ {str(lg.get('reason') or ('浏览器未启动' if not it['pid'] else '未登录'))[:60]}")
+        logger.info(f"   {it['name']:<12} CDP {it['port']:<5}"
+                    f"浏览器{'✅' if it['pid'] else '❌'}"
+                    f"  扩展/脚本{'✅' if it['deploy'] else '❌'}"
+                    f"  登录 {detail}")
+    logger.info("=" * 64)
+    logger.info("ℹ️ 浏览器保持运行（本模式不会开始签到）。")
+    logger.info("ℹ️ 要正式跑任务：删掉环境变量 BING_INIT_ACCOUNTS 后重新启动任务。")
+    return 0 if all_ok else 1
+
+
 def main():
     # 默认 0 = 不指定时长：正常运行时长由收工时间（RUN_DEADLINE / 时段末点）算出来。
     # 只有「RUN_WINDOW 留空 + 没配 RUN_DEADLINE」时它才会生效（0=常驻，等全部账号完成）。
@@ -6189,6 +6374,12 @@ def main():
     logger.info(f"👥 共 {len(accounts)} 个账号")
     for acc in accounts:
         logger.info(f"  - {acc['name']} ({acc['email']})  → 用户目录: {CHROME_USER_DATA_BASE}/user-{acc['name']}")
+
+    # 🧪 账号初始化模式：只做准备（浏览器 → 扩展/脚本/授权 → 登录），不写计划、
+    #    不生成搜索词、不进签到等待；处理完浏览器保持运行，任务到此结束。
+    _init_sel = _parse_init_accounts()
+    if _init_sel is not None:
+        return run_account_init(_init_sel, accounts)
 
     # 🧩 扩展包预检已在 main() 最开头做掉（见「启动第 1 步」）：账号列表、桌面、
     #    GUI 窗口命令、浏览器都在它之后。这里不再重复。
@@ -6933,26 +7124,31 @@ if __name__ == "__main__":
     # 停止后立即恢复脚本启动前的状态；SIGKILL/崩溃则由容器看门狗（gui-watchdog.sh）兜底。
     signal.signal(signal.SIGTERM, lambda sig, frm: (_ for _ in ()).throw(KeyboardInterrupt))
     try:
-        main()
+        sys.exit(main() or 0)
     except KeyboardInterrupt:
         pass
     except Exception as e:
         logger.error(f"❌ 未捕获异常: {e}", exc_info=True)
     finally:
-        # 兜底：无论任务正常/异常/SIGTERM 退出，都清理所有残留 profile 浏览器，
-        # 避免面板停止任务后 chromium 进程残留
-        logger.info("🧹 兜底清理残留浏览器进程...")
-        for d in glob.glob(os.path.join(CHROME_USER_DATA_BASE, "user-*")):
+        # 初始化模式（BING_INIT_ACCOUNTS）的目的就是「把浏览器留在那儿」，
+        # 兜底清理会让它白做，所以整段跳过；要收掉连浏览器在面板里停任务/重启容器。
+        if _INIT_MODE_ACTIVE:
+            logger.info("🧪 账号初始化模式：浏览器与桌面保持运行，跳过兜底清理")
+        else:
+            # 兜底：无论任务正常/异常/SIGTERM 退出，都清理所有残留 profile 浏览器，
+            # 避免面板停止任务后 chromium 进程残留
+            logger.info("🧹 兜底清理残留浏览器进程...")
+            for d in glob.glob(os.path.join(CHROME_USER_DATA_BASE, "user-*")):
+                try:
+                    if get_running_pid(d):
+                        close_browser(d, 0)
+                except Exception:
+                    pass
+            # 确保桌面（labwc/wayvnc/websockify）也被拆除，避免显示服务残留
             try:
-                if get_running_pid(d):
-                    close_browser(d, 0)
+                stop_desktop()
             except Exception:
                 pass
-        # 确保桌面（labwc/wayvnc/websockify）也被拆除，避免显示服务残留
-        try:
-            stop_desktop()
-        except Exception:
-            pass
         if os.path.isfile(STATE_FILE):
             try:
                 os.remove(STATE_FILE)

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.16
+// @version      1.3.17
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -9591,6 +9591,7 @@ const __scBgKeepAlive = (function() {
             /* 本轮阅读份额：掷 0~4 篇，做完就收手，剩下的留给后面的轮。
                一天只有 10 篇，全在头两轮读完的话，后面几轮就只剩搜索了。 */
             const share = RoundPlan.readShare(target);
+            RewardsAuto.state.readShareRound = share > 0 ? share : 0;
             Utils.log("📖", `今日还可阅读 ${target} 篇（上限 ${maxPerDay} 篇/天，每篇约 ${pointsPerArticle} 分），${share >= target ? "本轮做满" : `本轮份额 ${share} 篇`}`);
             if (!(share > 0)) {
                 Utils.log("🎲", `本轮阅读份额掷到 0（还剩 ${target} 篇，留给后面的轮）；本轮跳过阅读`);
@@ -9915,6 +9916,7 @@ const __scBgKeepAlive = (function() {
                做完就收手，剩下的留给后面的轮 —— 这样 30 次会被摊到 6~7 轮，
                而不是前 5 轮一个接一个地搜完。掷到 0 = 本轮完全不碰搜索。 */
             const share = RoundPlan.searchShare(needed);
+            RewardsAuto.state.searchShareRound = share > 0 ? share : 0;
             if (!(share > 0)) {
                 Utils.log("🎲", `本轮搜索份额掷到 0（还有 ${needed} 次没做，留给后面的轮）；本轮跳过搜索`);
                 return;
@@ -10530,6 +10532,63 @@ const __scBgKeepAlive = (function() {
             }
         },
 
+        /* ── 连续「做了不涨分」告警（v1.3.17）──
+           搜索和阅读是仅有的两项「上报被受理 ≠ 到账」的任务：IsAuthenticated=false、
+           服务端限流、词被拒，都能让一整轮白做，而配额数字一动不动。
+           这里按轮记账：本轮真做过（份额 > 0）、又没做满、进度一点没涨 → 记一次；
+           连续 3 次推一条通知（同一项 6 小时内只推一次）；进度涨了或做满就清零。
+           读数存 GM，跨轮、跨浏览器重启都在，按天重置。
+
+           ⚠ 只统计「真的动了手」的轮：份额掷到 0、任务已关闭、已经做满的轮一律不计，
+           否则一晚上能凑出好几次假警。 */
+        _watchNoGain(pcProg, pcMax, readProg, readMax, pcShare, readShare) {
+            const NO_GAIN_ROUNDS = 3;
+            const day = Utils.getTodayStr();
+            const items = [
+                { key: "search", label: "搜索", prog: Number(pcProg) || 0, max: Number(pcMax) || 0,
+                  share: Number(pcShare) || 0, on: !!Utils.taskOn("Tasks.search") },
+                { key: "read", label: "阅读", prog: Number(readProg) || 0, max: Number(readMax) || 0,
+                  share: Number(readShare) || 0, on: !!Utils.taskOn("Tasks.read") },
+            ];
+            for (const it of items) {
+                if (!it.on) continue;
+                const storeKey = `Notice.nogain.${it.key}`;
+                let rec = null;
+                try { rec = GM_getValue(storeKey, null); } catch (_) {}
+                if (!rec || typeof rec !== "object" || String(rec.day || "") !== day) {
+                    rec = { day, prog: it.prog, streak: 0 };
+                }
+                /* 做满了 / 今天这项没额度：清零，别拿昨天的残留继续数 */
+                if (!(it.max > 0) || it.prog >= it.max) {
+                    try { GM_setValue(storeKey, { day, prog: it.prog, streak: 0 }); } catch (_) {}
+                    continue;
+                }
+                /* 本轮份额 0 ＝ 根本没碰，不算「做了没涨」 */
+                if (!(it.share > 0)) {
+                    try { GM_setValue(storeKey, { day, prog: it.prog, streak: Number(rec.streak) || 0 }); } catch (_) {}
+                    continue;
+                }
+                /* 有进展 → 清零 */
+                if (it.prog > (Number(rec.prog) || 0)) {
+                    try { GM_setValue(storeKey, { day, prog: it.prog, streak: 0 }); } catch (_) {}
+                    continue;
+                }
+                const streak = (Number(rec.streak) || 0) + 1;
+                try { GM_setValue(storeKey, { day, prog: it.prog, streak }); } catch (_) {}
+                if (streak < NO_GAIN_ROUNDS) {
+                    Utils.log("🟠", `${it.label}本轮没涨分（${it.prog}/${it.max}），已连续 ${streak}/${NO_GAIN_ROUNDS} 轮`);
+                    continue;
+                }
+                Utils.notifyAnomaly("🟠",
+                    `${it.label}连续 ${streak} 轮做了没涨分（${it.prog}/${it.max}）\n`
+                    + `本轮动过 ${it.share} 次/篇，配额和积分都没动：多半是上报没被认成登录态，`
+                    + `或服务端在限流。建议打开 rewards.bing.com 手动做一次，确认到底能不能记账。`,
+                    `nogain_${it.key}`);
+                /* 推过就重新计数，免得之后每轮都撞到阈值（notifyAnomaly 自己还有 6 小时节流） */
+                try { GM_setValue(storeKey, { day, prog: it.prog, streak: 0 }); } catch (_) {}
+            }
+        },
+
         async runAll(opts) {
             const force = !!(opts && opts.force);
             this.lastRunStarted = false;
@@ -10568,6 +10627,10 @@ const __scBgKeepAlive = (function() {
                「离开超过 45 分钟」正是这个原因。这里补上，gap 才等于真实间隔。 */
             try { GM_setValue("Config.heartbeatAt", Date.now()); } catch (_) {}
             this.abortRound = false;
+            /* 本轮「是否真的动过搜索/阅读」标记：连续不涨分判定要用（见 _watchNoGain）。
+               每轮从 0 开始，只有掷到份额才置数 —— 掷到 0 的轮不能算「做了没涨」。 */
+            RewardsAuto.state.searchShareRound = 0;
+            RewardsAuto.state.readShareRound = 0;
             /* 「今日已完成 + 持续检测关闭」：只拦定时唤醒，不拦手动。
                手动「🚀 立即运行」是用户的明确意图 —— force=true 表示「我知道今天做完了，
                现在就是要再跑一轮」，所以这里必须让开，否则点了没反应。
@@ -11060,6 +11123,15 @@ const __scBgKeepAlive = (function() {
                     rows.push("💰 今日获取 +" + dayEarned
                         + (dayEarnedKnown ? "" : "（本轮）")
                         + " · 总积分 " + totalPoints);
+
+                    /* 搜索/阅读「做了不涨分」按轮记账：连续 3 轮没动就推一条通知。
+                       放在汇总这里是因为进度读数只有这里最全（面板接口 + 当日回读都合过了）。 */
+                    try {
+                        this._watchNoGain(info.pc.progress, info.pc.max, readProg, readMaxProg,
+                            RewardsAuto.state.searchShareRound, RewardsAuto.state.readShareRound);
+                    } catch (e) {
+                        Utils.log("🟡", `不涨分判定异常（不影响任务）: ${e.message}`);
+                    }
 
                     const intlShort = intlOn && intlFound > 0
                         && ((Number(RewardsAuto.state.intlDone) || 0) < intlFound
