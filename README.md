@@ -54,6 +54,7 @@
 | `tools/version_sync.py` | 把 README 版本表同步成脚本 `@version`、把各 py 文件头的 `# @version` 对齐 `__version__`（提交前自动跑） |
 | `tools/hotwords_probe.py` | **只验证搜索词**：读同一份 `AI_CONFIG`，打印每号完整词表，不启动浏览器、不写容器目录 |
 | `tools/edge_local_test.py` | **只验证 Edge 连签上报**：用已登录 profile 的副本起 chromium，静默取 token，读 Edge 通道 + 逐组试上报，认「回读 progress/complete」不认 HTTP 200 |
+| `tools/search_local_test.py` | **只验证 PC 搜索记账**：同样的 profile 副本起 chromium，真搜一次走「取 IG → ncheader → reportActivity」，认「面板 PCSearch 计数器涨了」不认 HTTP 200 |
 | `tools/CHANGELOG.md` | 每个版本的改动说明（改了什么/为什么/怎么验证） |
 | `build/` | 朱雀镜像构建物（Dockerfile、浏览器启动脚本、扩展包） |
 | `docs/` | 调度与节拍说明 |
