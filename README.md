@@ -9,8 +9,8 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.18** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.36 | 第 3 行 `# @version` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.19** | 第 4 行 `// @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.37 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
 
@@ -53,6 +53,7 @@
 | `tools/sc_sync.py` | 发布到脚本猫商店 #6006 |
 | `tools/version_sync.py` | 把 README 版本表同步成脚本 `@version`、把各 py 文件头的 `# @version` 对齐 `__version__`（提交前自动跑） |
 | `tools/hotwords_probe.py` | **只验证搜索词**：读同一份 `AI_CONFIG`，打印每号完整词表，不启动浏览器、不写容器目录 |
+| `tools/edge_local_test.py` | **只验证 Edge 连签上报**：用已登录 profile 的副本起 chromium，静默取 token，读 Edge 通道 + 逐组试上报，认「回读 progress/complete」不认 HTTP 200 |
 | `tools/CHANGELOG.md` | 每个版本的改动说明（改了什么/为什么/怎么验证） |
 | `build/` | 朱雀镜像构建物（Dockerfile、浏览器启动脚本、扩展包） |
 | `docs/` | 调度与节拍说明 |
@@ -155,10 +156,45 @@
 | `SC_AUTO_UPDATE` | `1` | 开跑前自动把脚本更新到源站最新 |
 | `SC_DEPLOY_UPDATE` | `1` | 每台浏览器起来、扩展/授权就绪后**立刻**把脚本对齐源站最新；`0`=只装扩展授权，版本留到开跑前统一校准 |
 | `SC_KICK` | `1` | 部署完 + 登录确认后主动让脚本猫「立即运行」一次（等同菜单里的 🚀）；`0`=只等 `@crontab` 每 30 分钟唤醒 |
+| `BING_TASKS` | 空 | **一个 JSON 管住脚本里的全部任务开关**（`Tasks.*`），见下；空=不干预，按脚本自己存着的开关跑 |
 | `HEADLESS_MODE` | `auto` | `auto` / `always` / `gui` |
 | `DESKTOP_ENABLE` | `1` | 是否允许拉起 noVNC 桌面（登录用） |
 | `CDP_BASE_PORT` | `9222` | 每账号一个，依次 +1 |
 | `BING_INIT_ACCOUNTS` | 空 | **只做初始化**（不跑签到）：按名单拉起浏览器 → 扩展/脚本/授权 → 登录检查。`all`=全部，或写目录名/邮箱（逗号分隔），见下 |
+
+### 任务开关（`BING_TASKS`，zy.py v1.2.37 / 脚本 v1.3.19 起）
+
+一个环境变量 + 一段 JSON，就能控制所有账号里脚本的每一项任务开不开：
+
+```
+BING_TASKS={"sign":true,"read":true,"promos":true,"quiz":true,"search":true,"edge":true,"desktopWeekly":true,"monthly":true,"claimPoints":true,"intlDaily":false}
+```
+
+| 键 | 对应 | 默认 |
+| --- | --- | --- |
+| `sign` | 每日签入 | 开 |
+| `read` | 新闻阅读 | 开 |
+| `promos` | 活动卡片（含打卡） | 开 |
+| `quiz` | Quiz 自动答题 | 开 |
+| `search` | PC 搜索 | 开 |
+| `edge` | Edge 浏览连签 | **开**（v1.3.19 起；之前被强制关过） |
+| `desktopWeekly` | 桌面应用每周专属 | 开 |
+| `monthly` | 月度计划 | 开 |
+| `claimPoints` | 自动领取待领积分 | 开 |
+| `intlDaily` | 国际版每日活动 | 关 |
+
+工作方式：`zy.py` 启动时解析一次 → 写进端口表（`/zy-ports.json` 的 `tasks` 字段）→
+每个账号的脚本猫认领端口时顺手把 `Tasks.*` 改成你要的值（值没变不重复写，只在真变了时打一行
+`🎛️ 面板下发任务开关：…`）。
+
+几条边界：
+
+* 写错键名 —— 忽略并 WARNING，列出可用键；**不会**因为少写一项就关掉别的任务。
+* 留空 / 不配 —— 完全不动，脚本继续用它自己存着的开关。
+* 值支持 `true/false`、`1/0`、`on/off`、`开/关`。
+* 为什么不用 UserConfig 的默认值：`default` 只在「从来没存过值」时生效，老 profile 的 GM 存储里
+  早就写死了 true/false，改 default 一辈子不生效（Edge 连签就是这么被 v1.3.8 写死成 false 的）。
+* 想临时改，**面板改完下次任务生效**；浏览器已经在跑的那一轮不会立刻变。
 
 ### 账号初始化模式（zy.py v1.2.33 起）
 
@@ -574,6 +610,20 @@ Edge 客户端每次搜索都会自动往 Bing URL 上注入的 partner code（�
 手机端不加。想去掉把脚本里 `EDGE_SEARCH_QS` 改成空字符串即可。
 注意：Edge 独有请求头（`sec-ms-gec` 等）**没有伪造** —— 实测它每次启动浏览器都重新生成，
 写死反而会露馅，所以这一项留空。
+
+**「Edge 浏览连签」为什么一直 0/30？**
+v1.3.19 已修，根因是 `amount` 的单位搞错了：服务端把上报里的 `amount` 当**分钟数**记账，
+而脚本一直发 `amount: 1`（活动属性里 `report_per_minutes = 5`），所以每次只落一条
+`q:1 / p:0` 的 activity，一分钟都不记；接着脚本自己那套「上报被接受但进度不推进 → 判定不认账」
+的止损就每天放弃一次，于是永远 0/30。
+
+现在两处改动：
+1. `amount` 改成 `report_per_minutes`（默认 5）—— 一次上报 `complete` 就直接 `False→True`；
+2. 不再为它单独等一个 5 分钟窗口：**搜索任务收尾时顺手报一次**（那时 token / 出口 / 浏览器都是热的），
+   末尾那条独立的 Edge 步骤只在没做成时兜底重试。
+
+本机想复现/验证：`python tools/edge_local_test.py --variants`（用已登录 profile 的副本，
+逐组 payload 试上报并回读 `progress/complete`，不动你正在用的浏览器）。
 
 **`💤 轮间休息中（本次是最后一个槽，下一次唤醒正常开跑）` 是出错了吗？**
 不是。休息槽是「醒来一行日志就退出」，这句话表示这次休息是本轮的最后一次，下一次唤醒就正常开跑。

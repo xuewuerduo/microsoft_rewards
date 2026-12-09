@@ -15,6 +15,75 @@
 
 ---
 
+## v1.3.19 · 2026-12-09（脚本本体 + 仅 zy.py 1.2.37：Edge 连签真正能记账了；任务开关搬到面板）
+
+> `microsoft-rewards.user.js` 1.3.18 → **1.3.19**；`tools/zy.py` 1.2.36 → **1.2.37**（新增 `BING_TASKS`）。
+> 没动 `sc_deploy.py` / `sc_sync.py` / 镜像。
+
+### 一、Edge 浏览连签长期 0/30：单位搞错了
+
+现象（12-09 整场日志）：
+
+```
+🌐 Edge 浏览连签：第 1/6 次上报已记账
+🟡 Edge 浏览连签：上报已被接受，但服务端进度未推进（0/30 分钟）—— 判定活动不认账，今日放弃
+```
+
+每天都是这样：接口 `code=0`、activity 也生成了，但 `edge_browsing_streak` 永远 0/30。
+v1.3.8 干脆把这个任务一次性关掉了。
+
+12-09 在本机用 `tools/edge_local_test.py` 对同一账号连打几组 payload，才看清：
+
+| payload | 服务端返回 | 回读活动属性 |
+| --- | --- | --- |
+| `amount: 1, type: "29"` | `200 / code:0`，activity `q:1, p:0` | `complete` 仍 `False`，progress 0 |
+| `amount: 5, type: "29"` | `200 / code:0`，activity `q:5` | **`complete` `False→True`**，`lastcompletedate` 写当天 |
+
+活动属性里写着 `report_per_minutes: 5` —— 服务端把 `amount` 当**分钟数**记账，
+脚本发 1 就等于「这次浏览了 1 分钟」，永远攒不到门槛。
+
+改动：
+1. `reportEdgeActivity` 收 `amount`，调用处传 `st.intervalMin`（= `report_per_minutes`）；
+2. 止损条件加 `st.count >= total` —— 这个活动服务端只回 `complete`、不推进 `minutesProgress`，
+   单次没变就放弃会把自己憋死；
+3. `Tasks.edge` 默认改回 `true`，并把 v1.3.8 那次「写死 false」的策略换成 `Config.policyApplied.v1319`
+   （老 profile 的 GM 里已经是 false，光改 default 不生效）。
+
+### 二、Edge 不再单开一步：搜索收尾顺手做掉
+
+一次 `amount=5` 就够，实在没必要为它单独等一个 5 分钟窗口。新增 `EdgeStreak.quickFinish()`，
+挂在「搜索」任务的收尾处（这时 token / 出口 / 浏览器都是热的）：
+
+```
+🎲 本轮任务顺序（端口 9222）：签到 → … → 搜索 → … → 领分 → 二次扫描 → Edge
+🌐 Edge 浏览连签：搜索收尾时顺带完成（一次上报 5 分钟，服务端已确认）
+```
+
+末尾那条独立的 `Edge` 步骤保留做兜底：`quickFinish` 没做成（没 token / 没活动 / 接口失败）时它照旧重试。
+
+### 三、任务开关全部搬到面板：一个 `BING_TASKS` 环境变量
+
+```
+BING_TASKS={"sign":true,"read":true,"search":true,"edge":true,"intlDaily":false}
+```
+
+`zy.py` 解析后写进端口表（`/zy-ports.json` 的 `tasks` 字段），脚本认领端口时把它落成 `Tasks.*`。
+只认 10 个已知键、值没变不重写、非法 JSON 不干预（不会因为写错一个字把所有任务关掉）。
+老 profile 的 UserConfig `default` 之所以靠不住，就是因为它只在「从没存过值」时生效。
+
+### 怎么验证改对了
+
+1. 面板加 `BING_TASKS={"edge":true}`，重启任务；日志里应出现
+   `任务开关（BING_TASKS）= 面板下发…；开：Edge 连签`；
+2. 脚本日志里应出现 `🎛️ 面板下发任务开关：Edge 连签=开`（只在真变了时打一次）；
+3. 跑完搜索那一项后应出现 `🌐 Edge 浏览连签：搜索收尾时顺带完成`；
+4. 回读：`python tools/edge_local_test.py`，`complete` 应为 `True`、`lastcompletedate` 是当天。
+
+> 12-09 本机实测这条链路已经打通：一次 `amount=5` 上报后 `complete` 变 `True`，
+> 次日 `lastcompletedate` 归零后由搜索收尾再次完成。
+
+---
+
 ## v1.2.36 · 2026-12-09（sc_deploy.py 1.1.9 + zy.py 1.2.36：别再把脚本猫的 offscreen 当僵尸页关掉）
 
 > `tools/sc_deploy.py` 1.1.8 → **1.1.9**；`tools/zy.py` 1.2.35 → **1.2.36**（只改了触发调用的一行）。

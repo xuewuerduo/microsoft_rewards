@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.18
+// @version      1.3.19
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -202,7 +202,7 @@ Tasks:
     edge:
         title: Edge 浏览连签
         type: checkbox
-        default: false
+        default: true
     desktopWeekly:
         title: 桌面应用每周专属任务
         type: checkbox
@@ -350,17 +350,19 @@ const __scBgKeepAlive = (function() {
         } catch (_) {}
     })();
 
-    /* 一次性策略落地（v1.3.8）：关掉「Edge 浏览连签」。
-       这个账号的 edge_browsing_streak 长期 0/30：上报被服务端接受（code=0）但
-       minutesProgress 从不推进，每轮白等 30 分钟窗口，还在汇总里留一个永远 ⏳
-       的项——顺便把 zy.py「连续 3 轮读数不变」的停滞判定喂满，导致提前关浏览器。
-       老 profile 的 GM 存储里 Tasks.edge 已经是 true，光改 default 不生效，故显式写 false。
-       只跑一次：以后在面板手动勾回来不会被反复覆盖。 */
+    /* 一次性策略落地（v1.3.19）：把「Edge 浏览连签」重新打开。
+       v1.3.8 曾显式关掉它，理由是 edge_browsing_streak 长期 0/30「上报被接受但分钟数
+       不推进」。2026-12-09 本机实测找到了真正的根因：
+         服务端把上报里的 amount 当「分钟数」记账，而 reportEdgeActivity 一直发
+         amount:1（活动属性 report_per_minutes=5），于是只落一条 q:1 / p:0 的 activity，
+         一分钟都不记；把 amount 改成 report_per_minutes 后，complete 立刻 False→True。
+       老 profile 的 GM 存储里 Tasks.edge 已经被写成 false，光改 UserConfig 的 default
+       不生效，所以这里显式写回 true。带独立版本标记，只跑一次：以后在面板手动关掉不会被反复覆盖。 */
     (() => {
-        const KEY = "Config.policyApplied.v138";
+        const KEY = "Config.policyApplied.v1319";
         try {
             if (GM_getValue(KEY, false)) return;
-            try { GM_setValue("Tasks.edge", false); } catch (_) {}
+            try { GM_setValue("Tasks.edge", true); } catch (_) {}
             try { GM_setValue(KEY, true); } catch (_) {}
         } catch (_) {}
     })();
@@ -754,6 +756,15 @@ const __scBgKeepAlive = (function() {
         ACTIVATION_OFFER: "edge_flight_1_ww_treatment_eligible",
         TARGET_MINUTES: 30,
         MAX_EXTRA_ROUNDS: 3,
+    };
+
+    /* 面板可下发的任务开关（zy.py 的 BING_TASKS 环境变量 → 端口表 tasks 字段 → 这里）。
+       键名就是 UserConfig 里 Tasks.* 的后半段；只认这张表里的键，别的键一律忽略，
+       免得面板写错一个字就把脚本里某个内部开关改坏。 */
+    const TASK_SWITCH_KEYS = {
+        sign: "签到", read: "阅读", promos: "活动卡片", quiz: "Quiz", search: "搜索",
+        edge: "Edge 连签", desktopWeekly: "桌面专属", monthly: "月度计划",
+        claimPoints: "领分", intlDaily: "国际版每日活动"
     };
 
     /* Edge 身份标记（2026-12-06，对照本机真实 Edge 抓包）：
@@ -2150,6 +2161,7 @@ const __scBgKeepAlive = (function() {
                     const t = JSON.parse(txt);
                     if (!t || typeof t !== "object") continue;
                     this._noteRunUntil(t);
+                    this._noteTasks(t);
                     return { table: t, url: url };
                 } catch (_) { /* 换下一个端口 */ }
             }
@@ -2161,6 +2173,32 @@ const __scBgKeepAlive = (function() {
                免得 zy.py 那边算出脏值把脚本锁在时段外一整天。 */
             const now = Date.now();
             this.runUntil = (v > now - 60000 && v < now + 26 * 3600 * 1000) ? v : 0;
+        },
+        /* 面板任务开关（zy.py 的 BING_TASKS，一个 JSON 环境变量管全部 Tasks.*）。
+           为什么由面板覆盖本地：UserConfig 的 default 只在「从没存过值」时生效，
+           老 profile 的 GM 里早就有 true/false，改 default 一辈子不生效；
+           面板是唯一能一处改动、多账号同时生效的入口。
+           只改和当前值不一样的键，且只认 TASK_SWITCH_KEYS 里的键，写错字不影响别的开关。 */
+        _noteTasks(t) {
+            const tasks = t && t.tasks;
+            if (!tasks || typeof tasks !== "object") return;
+            const changed = [];
+            for (const [rawKey, rawVal] of Object.entries(tasks)) {
+                const key = String(rawKey).replace(/^Tasks\./, "").trim();
+                if (!Object.prototype.hasOwnProperty.call(TASK_SWITCH_KEYS, key)) continue;
+                const on = (typeof rawVal === "boolean")
+                    ? rawVal
+                    : ["1", "true", "on", "yes", "y", "开", "开启", "是"]
+                        .indexOf(String(rawVal).trim().toLowerCase()) >= 0;
+                try {
+                    const cur = GM_getValue("Tasks." + key, null);
+                    if (cur !== on) {
+                        GM_setValue("Tasks." + key, on);
+                        changed.push(`${TASK_SWITCH_KEYS[key]}=${on ? "开" : "关"}`);
+                    }
+                } catch (_) { /* 存储不可用就算了，按本地开关继续跑 */ }
+            }
+            if (changed.length) Utils.log("🎛️", `面板下发任务开关：${changed.join("、")}`);
         },
         /* 取 zy.py 为自己这个账号生成的当日搜索词（/zy-hotwords.json?name=<账号>）。
            容器侧链路：抓各平台热榜 → AI 改写（失败用热搜词兜底）→ 每账号一个文件。
@@ -4040,14 +4078,19 @@ const __scBgKeepAlive = (function() {
             }
         },
 
-        async reportEdgeActivity({ offerid, type, region }) {
+        /* amount 是「分钟数」，不是「第几次」——2026-12-09 本机实测：
+           amount:1 → 服务端只落一条 q:1 / p:0 的 activity，progress 一动不动；
+           amount:report_per_minutes(=5) → complete 立刻 False→True。
+           所以这里必须传当前窗口的分钟数，别再用固定 1。 */
+        async reportEdgeActivity({ offerid, type, region, amount }) {
+            const qty = Math.max(1, Math.round(Number(amount) || 1));
             try {
                 const res = await this.withTokenRetry(token => Utils.xhr({
                     method: "POST",
                     url: "https://prod.rewardsplatform.microsoft.com/dapi/me/activities",
                     headers: this._edgeHeaders(region, token),
                     data: JSON.stringify({
-                        amount: 1,
+                        amount: qty,
                         attributes: { offerid },
                         request_user_info: true,
                         type
@@ -8527,6 +8570,61 @@ const __scBgKeepAlive = (function() {
             Utils.log("🌐", `Edge 浏览连签任务已完成！（今日 ${EDGE.TARGET_MINUTES} 分钟浏览已记账）`);
         },
 
+        /* 搜索收尾顺手做掉「Edge 浏览连签」（v1.3.19）。
+
+           实测（2026-12-09 本机）：服务端把 amount 当分钟数，一次
+           amount=report_per_minutes(5) 的上报就能让 complete 变 true ——
+           也就是说这项根本不需要单独等一个 5 分钟窗口、单独占一个任务步骤。
+           放在搜索收尾做，是因为这时 token、出口、浏览器都热着，几乎零额外开销。
+
+           失败/拿不到活动就安静返回 false：末尾那条独立 Edge 步骤仍会照旧重试，
+           这里只是「能顺手做掉就做掉」。 */
+        async quickFinish(tag = "") {
+            try {
+                if (!this.enabled()) return false;
+                const st = this.state();
+                if (st.giveUp) return false;
+                if (st.complete && Date.now() - st.sync < 2 * 60 * 60 * 1000) return true;
+                if (!RewardsAuto.state.token) {
+                    const ok = await API.renewToken();
+                    if (!ok || !RewardsAuto.state.token) return false;
+                }
+                const region = API.edgeRegion();
+                const profile = await API.getEdgeProfile(region);
+                const promo = profile ? this.findPromotion(profile) : null;
+                if (!promo) return false;
+                const attr = promo.attributes || {};
+                if (String(attr.complete).toLowerCase() === "true") {
+                    st.complete = true;
+                    st.sync = Date.now();
+                    st.count = st.total || st.count;
+                    this.save(st);
+                    return true;
+                }
+                const offerid = String(attr.offerid || "").trim();
+                if (!offerid) return false;
+                const interval = this.intervalOf(attr);
+                const res = await API.reportEdgeActivity({
+                    offerid, type: this.typeOf(attr), region, amount: interval
+                });
+                if (!res || res.code !== 0) return false;
+                const after = await API.getEdgeProfile(region);
+                const p2 = after ? this.findPromotion(after) : null;
+                if (p2) this.syncFromPromo(st, p2);
+                if (!p2 || String((p2.attributes || {}).complete).toLowerCase() !== "true") return false;
+                st.complete = true;
+                st.count = st.total || st.count;
+                st.sync = Date.now();
+                this.save(st);
+                this.notifyDone(st);
+                Utils.log("🌐", `Edge 浏览连签：${tag ? tag + "时" : ""}顺带完成`
+                    + `（一次上报 ${interval} 分钟，服务端已确认）`);
+                return true;
+            } catch (e) {
+                return false;
+            }
+        },
+
         async step() {
             const st = this.state();
             const totalOf = () => st.total || Math.ceil(EDGE.TARGET_MINUTES / Math.max(1, st.intervalMin));
@@ -8671,7 +8769,9 @@ const __scBgKeepAlive = (function() {
 
             /* 上报前记下服务端回读到的分钟进度，作为「服务端认不认账」的基准。 */
             const beforeMin = Number(st.serverMin) || 0;
-            const res = await API.reportEdgeActivity({ offerid: st.offerid, type: st.type, region });
+            const res = await API.reportEdgeActivity({
+                offerid: st.offerid, type: st.type, region, amount: st.intervalMin
+            });
             const code = (res && typeof res.code === "number") ? res.code : -1;
             if (code !== 0) {
                 Utils.log("🟡", `Edge 浏览连签：第 ${Math.min(st.count + 1, total)}/${total} 次上报失败（code=${code}），稍后重试`);
@@ -8700,13 +8800,15 @@ const __scBgKeepAlive = (function() {
             /* 止损：上报已被接受（code=0，非失败），但服务端分钟进度一点没涨。
                说明这个活动对当前账号/地区不认账，继续上报只是白刷接口 ——
                当天直接放弃，明天 state() 按日期自然重置后自动重试。
-               ⚠ 只在确实读到了服务端 promo 时才判，避免「服务端没返回」被误判成不认账。 */
+               ⚠ 只在确实读到了服务端 promo 时才判，避免「服务端没返回」被误判成不认账。
+               ⚠ v1.3.19：必须报满一轮（count >= total）才判 —— 这个活动服务端只回
+                 complete（不推进 minutesProgress），单次上报没变就放弃会把自己憋死。 */
             const afterMin = Number(st.serverMin) || 0;
-            if (afterPromo && afterMin <= beforeMin) {
+            if (afterPromo && afterMin <= beforeMin && st.count >= total) {
                 st.giveUp = true;
                 st.sync = Date.now();
                 this.save(st);
-                Utils.log("🟡", `Edge 浏览连签：上报已被接受，但服务端进度未推进（${afterMin}/${EDGE.TARGET_MINUTES} 分钟）—— 判定活动不认账，今日放弃（明日自动重试）`);
+                Utils.log("🟡", `Edge 浏览连签：已上报 ${st.count}/${total} 次，服务端仍未确认完成—— 判定活动不认账，今日放弃（明日自动重试）`);
                 return { done: false, skipped: true, count: st.count, total, waitMs: 6 * 60 * 60 * 1000 };
             }
             this.save(st);
@@ -10818,6 +10920,10 @@ const __scBgKeepAlive = (function() {
                             catch (e) { Utils.log("🟡", `热搜词准备失败：${e && e.message ? e.message : e}`); }
                         }
                         await withRetry(() => this.doSearch(roundDeadline), "搜索");
+                        /* Edge 连签只有一次 5 分钟上报就能完成，借搜索收尾顺手做掉：
+                           token / 出口 / 浏览器都是热的，省掉它自己那一个 5 分钟等待窗口。
+                           做成了末尾的独立 Edge 步骤会直接判「已完成」，没做成它会照旧重试。 */
+                        try { await EdgeStreak.quickFinish("搜索收尾"); } catch (_) {}
                     } },
                     { name: "连签检测", run: async () => {
                         if (!dueThisRound["连签检测"]) return;

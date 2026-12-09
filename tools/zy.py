@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.36   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.37   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.36"
+__version__ = "1.2.37"
 
 import os
 import re
@@ -490,6 +490,67 @@ SC_CALIB_WAIT_SEC = int(os.getenv("SC_CALIB_WAIT_SEC", "180") or 180)
 # 校准前等「正在跑的那一轮跑完」的上限秒数：校准会重建后台上下文，
 # 中途插进去会把那一轮掐断（线上 20:45 long 那轮就是这么丢的）
 SC_CALIB_ROUND_WAIT = int(os.getenv("SC_CALIB_ROUND_WAIT", "300") or 300)
+
+# ── 任务开关（BING_TASKS）────────────────────────────────────────────────
+# 一个 JSON 环境变量管住脚本里的全部 Tasks.*：
+#     BING_TASKS={"sign":true,"read":true,"search":true,"edge":true,"intlDaily":false}
+# 为什么放到面板：UserConfig 的 default 只在「从来没有存过值」时生效，老 profile 的
+# GM 存储里早就写死了 true/false，改 default 一辈子不生效（Edge 连签就是这么被 v1.3.8
+# 写死成 false 的）。面板一处改动 → 端口表 tasks 字段 → 每个账号的脚本猫各自应用，
+# 多账号同时生效，也不用逐个进浏览器点。
+TASK_SWITCH_KEYS = {
+    "sign": "签到", "read": "阅读", "promos": "活动卡片", "quiz": "Quiz", "search": "搜索",
+    "edge": "Edge 连签", "desktopWeekly": "桌面专属", "monthly": "月度计划",
+    "claimPoints": "领分", "intlDaily": "国际版每日活动",
+}
+_TASK_ON = ("1", "true", "on", "yes", "y", "开", "开启", "是")
+_TASK_OFF = ("0", "false", "off", "no", "n", "关", "关闭", "否")
+
+
+def _parse_task_switches(raw):
+    """BING_TASKS=JSON → {"edge": True, ...}（键名去掉可选的 Tasks. 前缀）。
+
+    空 / 非法 / 不是对象 → 返回 {}，表示「本次不干预」：脚本继续用自己存着的开关，
+    绝不因为面板少配一项就把所有任务关掉。
+    """
+    txt = str(raw or "").strip()
+    if not txt:
+        return {}
+    try:
+        obj = json.loads(txt)
+    except Exception as e:
+        logger.warning(f"⚠️ BING_TASKS 不是合法 JSON（{e}），本次不干预任务开关：{txt[:150]}")
+        return {}
+    if not isinstance(obj, dict):
+        logger.warning(f"⚠️ BING_TASKS 要写成 JSON 对象，收到 {type(obj).__name__}，本次不干预")
+        return {}
+    out, unknown, bad = {}, [], []
+    for k, v in obj.items():
+        key = str(k).strip().replace("Tasks.", "")
+        if key not in TASK_SWITCH_KEYS:
+            unknown.append(str(k))
+            continue
+        if isinstance(v, bool):
+            on = v
+        else:
+            s = str(v).strip().lower()
+            if s in _TASK_ON:
+                on = True
+            elif s in _TASK_OFF:
+                on = False
+            else:
+                bad.append(f"{k}={v!r}")
+                continue
+        out[key] = on
+    if unknown:
+        logger.warning(f"⚠️ BING_TASKS 里有不认识的键（已忽略）：{', '.join(unknown)}"
+                       f"；可用：{', '.join(TASK_SWITCH_KEYS)}")
+    if bad:
+        logger.warning(f"⚠️ BING_TASKS 里这些值看不懂（已忽略）：{', '.join(bad)}")
+    return out
+
+
+TASK_SWITCHES = _parse_task_switches(os.getenv("BING_TASKS", ""))
 
 # 🖥️ 显示模式（默认无头浏览器省资源；检测未登录时按需拉起 noVNC 桌面让用户登录）
 # HEADLESS_MODE: auto(默认) / always(永远无头) / gui(始终带界面)
@@ -4400,6 +4461,7 @@ def _publish_port_map(account, port, muid="", email=""):
             "email": (email or "").strip().lower(), "at": now,
         }
         _PORT_MAP_TEXT = json.dumps({"ts": now, "runUntil": _RUN_UNTIL_MS,
+                                     "tasks": TASK_SWITCHES,
                                      "accounts": _PORT_MAP}, ensure_ascii=False)
         text = _PORT_MAP_TEXT
     try:
@@ -6202,6 +6264,7 @@ def write_run_plan(plan: dict, run_seconds: int):
         with _PORT_MAP_LOCK:
             _PORT_MAP_TEXT = json.dumps({"ts": int(time.time() * 1000),
                                          "runUntil": _RUN_UNTIL_MS,
+                                         "tasks": TASK_SWITCHES,
                                          "accounts": _PORT_MAP}, ensure_ascii=False)
     data = {
         "date": f"{datetime.now():%Y-%m-%d}",
@@ -6209,6 +6272,7 @@ def write_run_plan(plan: dict, run_seconds: int):
         "startAt": plan["start_at"].isoformat(timespec="seconds"),
         "runUntil": dl.isoformat(timespec="seconds") if dl else None,
         "runSeconds": run_seconds,
+        "tasks": TASK_SWITCHES,
         "ts": int(time.time() * 1000),
     }
     text = json.dumps(data, ensure_ascii=False, indent=2)
@@ -6457,6 +6521,16 @@ def main():
                 if SC_KICK else
                 "  脚本唤醒 = 只靠 @crontab 定时唤醒（SC_KICK=0，不主动触发）")
     logger.info(f"  搜索参数请查看「脚本猫-微软积分商城签到脚本」的 UserConfig 页面配置")
+    if TASK_SWITCHES:
+        on = [TASK_SWITCH_KEYS[k] for k, v in TASK_SWITCHES.items() if v]
+        off = [TASK_SWITCH_KEYS[k] for k, v in TASK_SWITCHES.items() if not v]
+        logger.info("  任务开关（BING_TASKS）= 面板下发，随端口表发给脚本"
+                    + (f"；开：{'、'.join(on)}" if on else "")
+                    + (f"；关：{'、'.join(off)}" if off else ""))
+    else:
+        logger.info("  任务开关 = 未配置 BING_TASKS，按脚本自己存着的开关跑"
+                    "（想在面板统一控制就设一个 JSON，如 "
+                    "{\"sign\":true,\"search\":true,\"edge\":true}）")
     if not AI_HOTWORDS_ENABLE:
         logger.info("  每日搜索词 = 关闭（AI_HOTWORDS_ENABLE=0，脚本走自己的热搜链路）")
     elif _ai_has_key():
