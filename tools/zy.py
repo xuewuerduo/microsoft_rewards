@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.33   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.35   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -94,8 +94,20 @@
  可选 SC_SCRIPT_ID             兼容保留（脚本来源已固定 Gitea raw，不再按 ID 取码）
  可选 SC_SCRIPT_NAME           已装脚本名片段（默认「微软积分」）
  可选 SC_EXT_DIR               脚本猫解包扩展目录（默认从 /app/extensions、/data/extensions 找）
- 可选 SC_AUTO_UPDATE           任务开跑前校准「已装脚本 vs 源站最新」，落后就更新
+ 可选 SC_AUTO_UPDATE           校准「已装脚本 vs 源站最新」，落后就更新
                                 （默认 1；0=只在 --update-script 时手动更新）
+ 可选 SC_DEPLOY_UPDATE         每个账号浏览器起来、扩展/授权就绪后，立刻把脚本对齐源站最新
+                                （默认 1；0=回到旧行为：这里只装扩展+授权，版本留给开跑前统一校准）
+                                为什么要提前：profile 里常留着上一版脚本，而脚本自带 @updateURL
+                                + 部署时开着「静默更新」，脚本猫会在运行中自己升级，升完 cron
+                                不重新注册 → 该账号彻底静默（2026-12-09 dehongliu 12:32 升级后
+                                74 分钟零日志）。部署后就对齐，脚本猫没有可升的版本，从源头断掉。
+ 可选 SC_KICK                  装好/更新完脚本后，主动让脚本猫「立即运行」这个脚本一次
+                                （默认 1；0=只靠脚本猫每 30 分钟的 @crontab 唤醒）
+                                为什么需要：脚本是 @crontab 脚本，正常靠定时唤醒；但实跑里
+                                出现「脚本装好了、cron 却一直不敲门」，两账号 4 小时零日志
+                                （2026-12-09）。主动踢一脚 = 脚本猫菜单里的「立即运行」，
+                                只影响什么时候开跑，不改脚本自己的轮次与份额记账。
  可选 SC_EXT_UPDATE            任务开始前校准脚本猫扩展插件版本
                                 （默认 1；0=不检查扩展，只校准脚本）
  可选 SC_EXT_REPO              扩展版本来源仓库（默认 scriptscat/scriptcat）
@@ -203,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.33"
+__version__ = "1.2.35"
 
 import os
 import re
@@ -457,6 +469,19 @@ SC_EXT_DIR = os.getenv("SC_EXT_DIR", "")                # 脚本猫解包扩展�
 # 任务开跑前校准版本（默认开）。注意时机：浏览器刚起来时**不**做，等脚本猫首轮心跳
 # 到了（脚本已加载、任务还没开跑）再统一做一次，避免刚启动就 reload 打断初始化。
 SC_AUTO_UPDATE = os.getenv("SC_AUTO_UPDATE", "1").strip().lower() not in ("0", "false", "no", "off")
+# 部署后立即把该账号的脚本对齐源站最新（默认开；受 SC_AUTO_UPDATE 总闸约束）。
+# 不这么做的话：profile 里留着上一版脚本 + 部署时开了「静默更新」+ 脚本自带 @updateURL
+# → 脚本猫会在运行中自己升级，升级后 cron 不重新注册，该账号就彻底静默。
+# 2026-12-09 dehongliu：11:48 带 v1.3.16 起跑 → 12:32 脚本猫自己升到 v1.3.18 →
+# 之后 74 分钟零日志，直到静默止损才被抓到。部署后立刻对齐就没有可升的版本了。
+SC_DEPLOY_UPDATE = os.getenv("SC_DEPLOY_UPDATE", "1").strip().lower() not in ("0", "false", "no", "off")
+# 装好/更新完脚本后主动踢一脚：让脚本猫「立即运行」这个脚本一次（默认开）。
+# 脚本是 @crontab 脚本，正常 30 分钟唤醒一次；但 2026-12-09 实跑里两个账号的浏览器从
+# 11:47/13:44 起就一直没被 cron 敲过门（4 小时里唯一的脚本日志是脚本猫自己的
+# install success / silent update script），签到一次都没跑。用脚本猫自己的
+# 「立即运行」通道踢一脚，就能把「等下一次 cron」变成「现在就跑」，也让静默止损
+# 真正能救回来（只 reload 扩展并不发起执行）。
+SC_KICK = os.getenv("SC_KICK", "1").strip().lower() not in ("0", "false", "no", "off")
 # 同上，顺带校准脚本猫扩展插件本身（磁盘解包目录有新版本就 reload；商店版点一次更新）
 SC_EXT_UPDATE = os.getenv("SC_EXT_UPDATE", "1").strip().lower() not in ("0", "false", "no", "off")
 # 已废弃：v0.81 起不再等「脚本猫首轮心跳」（实测白等 30~100 秒）。
@@ -2826,6 +2851,15 @@ def _print_run_status(focus=None, why=""):
         logger.info(line)
 
 
+# 脚本猫自己写进日志表的「管理动作」文案（不是用户脚本的输出）。
+# 2026-12-09：两个账号全下午只留下 install success / silent update script 这两条
+# 「带脚本名」的日志，被当成「脚本跑过」的脚印，于是「完全没跑」那条告警整场没触发。
+_SC_OP_MSG = {
+    "install success", "install script", "silent update script",
+    "silent update success", "enable script", "disable script",
+}
+
+
 def _sc_reader(name, port):
     """轮询读取脚本猫/扩展猫 IndexedDB 日志（=扩展「运行日志」同一数据源），
     仅打印日志内容（精简），错误日志额外发送通知"""
@@ -2887,12 +2921,17 @@ def _sc_reader(name, port):
                                         if not sname:
                                             continue
                                         # 脚印：有用户脚本日志 = 脚本确实在跑（用于「完全没跑」告警兜底）
-                                        mark_script_footprint(name)
+                                        # 但脚本猫自己的安装/更新提示不算脚印：它只能证明「脚本装上了」，
+                                        # 不能证明「脚本跑起来了」。2026-12-09 两个账号全下午就只留下
+                                        # install success / silent update script，把「完全没跑」告警整场
+                                        # 挡掉了，只剩 50 分钟后的「跑到一半停摆」误报。
                                         if comp and comp != "GM_log":
                                             tag = f"内部[{comp}]"
                                         else:
                                             tag = sname[:40]
                                         line = (lg.get("m") or "").replace("\n", " ↵ ")
+                                        if line.strip().lower() not in _SC_OP_MSG:
+                                            mark_script_footprint(name)
                                         # 轮次忙/闲：校准（reload 扩展 / 更新脚本）会重建后台上下文，
                                         # 正在跑的那一轮会被掐断。用脚本自己的开始/结束日志判断空窗。
                                         try:
@@ -2971,7 +3010,10 @@ def _stall_repair(name, port, attempt):
 
     attempt=1：确认「脚本还在、还启用」——静默更新后脚本可能被更新成关闭状态，
                cron 就再也不敲门了（实跑日志里 marvin 15:04 更新成功后彻底静默）。
-    attempt=2：上面没用就 reload 一次扩展，让后台 SW 重建、cron 重新挂上。
+    attempt≥2：reload 一次扩展（让后台 SW 重建、cron 重新挂上）+ 主动触发一次运行。
+               只 reload 是不够的：2026-12-09 dehongliu / long 各 reload 两次都没恢复，
+               因为 reload 只重建后台上下文、并不发起执行；真正能把它叫醒的是
+               脚本猫自己的「立即运行」通道（sc_deploy.run_script）。
 
     返回 (ok, detail)。任何异常都只记日志，绝不影响主任务。
     """
@@ -2986,9 +3028,16 @@ def _stall_repair(name, port, attempt):
         if not res.get("ok"):
             return False, str(res.get("detail") or "ensure_browser 未成功")
         ext_id = res.get("ext_id")
-        if attempt >= 2 and ext_id:
-            ok = sd.reload_ext(port, ext_id, log=log)
-            return bool(ok), ("已 reload 扩展 %s" % ext_id) if ok else "reload 扩展失败"
+        if attempt >= 2:
+            bits = []
+            if ext_id:
+                ok = sd.reload_ext(port, ext_id, log=log)
+                bits.append(("已 reload 扩展 %s" % ext_id) if ok else "reload 扩展失败")
+                if ok:
+                    time.sleep(3)      # 等后台 SW 重建完再触发，否则触发会打空
+            kicked = _kick_script(name, port, why="静默止损")
+            bits.append("已主动触发一次运行" if kicked else "主动触发未成功")
+            return kicked, "；".join(bits)
         return True, "脚本已确认存在且启用（v%s）" % (res.get("version") or "?")
     except Exception as e:
         return False, "%s: %s" % (type(e).__name__, e)
@@ -3040,6 +3089,10 @@ def _no_run_watch():
                    f"或该账号 Cookie 是否失效。")
             send(f"【告警】账号 {n} 脚本未运行", msg)
             logger.warning(f"🚨 账号 {n} 脚本未运行（{NO_RUN_GRACE_MIN} 分钟内零脚印）")
+            # 零脚印 = 连 @crontab 都没敲过一次门（脚本猫自己的 install success 不算脚印），
+            # 这时 reload 扩展没用，直接走「立即运行」把它叫醒。
+            if ports.get(n):
+                _kick_script(n, ports[n], why="完全没跑")
 
         # ── ③ 长时间零输出 → 直接关掉这个账号的浏览器 ──
         #   为什么放在 ② 之前：② 是「先试着救」（reload 扩展），救了两轮还不出声，
@@ -3502,6 +3555,59 @@ def _ensure_script_deploy(name: str, user_dir: str, port: int, run: bool = False
     return False
 
 
+def _deploy_align_script(name: str, port: int, user_dir: str):
+    """部署完立刻把该账号的签到脚本对齐源站最新（SC_DEPLOY_UPDATE=0 时整个跳过）。
+
+    为什么要在部署这一步就做（而不是照旧等开跑前统一校准）：
+    账号 profile 里常留着上一版脚本，而脚本自带 @updateURL、部署时又开着「静默更新」，
+    于是脚本猫会在任务跑着的时候自己升级 —— 升级后 cron 不重新注册，这个账号就彻底
+    静默（2026-12-09 dehongliu 11:48 带 v1.3.16 起跑，12:32 脚本猫自己升到 v1.3.18，
+    之后 74 分钟零日志）。部署后立刻对齐到源站最新，脚本猫就没有可升的版本，
+    从源头断掉这次自更新；代价是这台浏览器多花几秒。
+    版本比较本身是幂等的：已是最新时只读一次版本号，不会重复安装。
+    """
+    if not SC_DEPLOY_UPDATE or not port:
+        return
+    try:
+        _ensure_script_latest(name, port, user_dir)
+    except Exception as e:
+        # 对齐失败不影响任务：脚本还是能跑，只是可能跑在旧版上
+        logger.warning(f"  ⚠️ 账号 {name} 部署后脚本版本对齐异常（不影响任务继续）: {e}")
+
+
+def _kick_script(name: str, port: int, why: str = "") -> bool:
+    """让脚本猫立刻执行一次这个账号的签到脚本（= 脚本猫菜单「🚀 立即运行」同一通道）。
+
+    脚本是 @crontab 脚本，正常由脚本猫每 30 分钟唤醒；这里只是把「等下一次唤醒」
+    换成「现在就跑」。不改脚本自己的排期、轮次与份额记账，跑完它照旧按 @crontab 走。
+
+    为什么会需要它：2026-12-09 实跑里，两个账号的浏览器分别从 11:47 / 13:44 起来，
+    脚本装好、扩展正常、Cookie 授权正常，但 4 小时内**一次 cron 唤醒都没有**——
+    logger 表里唯一的脚本名日志是脚本猫自己的 install success / silent update script。
+    reload 扩展（止损 attempt=2）也救不回来，因为它只是重建后台上下文，并不发起执行。
+
+    失败只记日志、返回 False，绝不影响主任务。
+    """
+    if not SC_KICK or not port:
+        return False
+    sd = _load_sc_deploy()
+    if not sd or not hasattr(sd, "run_script"):
+        return False
+    tail = f"（{why}）" if why else ""
+    try:
+        ok = sd.run_script(port, name_hint=SC_SCRIPT_NAME,
+                           log=lambda m: logger.info("    " + str(m).strip()))
+    except Exception as e:
+        logger.warning(f"  ⚠️ 账号 {name} 主动触发脚本异常{tail}（不影响任务继续）: {e}")
+        return False
+    if ok:
+        logger.info(f"  👟 账号 {name} 已主动触发脚本运行{tail}")
+    else:
+        logger.warning(f"  ⚠️ 账号 {name} 主动触发脚本失败{tail}，仍按 @crontab 定时唤醒等"
+                       f"（SC_KICK=0 可关掉这个主动触发）")
+    return bool(ok)
+
+
 # ── 启动前校准脚本版本：落后于源站（Gitea raw）就更新 ───────────────────────
 # 源站版本只在进程内取一次（10 分钟缓存）：4 个账号串行启动时不该拉 4 次 600KB。
 _SRC_VER = {"ver": None, "ts": 0.0}
@@ -3892,6 +3998,15 @@ def _pre_task_calibrate(browsers, plan=None, max_wait=None):
         for t in ths:
             t.join(timeout=300)
         logger.info("🧩 开跑前校准结束（本次运行不再重复检查）")
+        # 校准里可能 reload 过扩展 / 更新过脚本 → 后台上下文被重建，校准前踢的那一轮就断了；
+        # 而 @crontab 未必马上再来一次（12-09 整场都没来过）。给「到现在还没出过声」的账号
+        # 补踢一脚，保证校准结束后一定有一轮在跑。已经有日志的账号不重复踢，免得刷重复轮。
+        if SC_KICK:
+            with _NORUN_LOCK:
+                silent = [n for n, _p, _u in targets if n not in _SCRIPT_FOOTPRINT]
+            for n, p, _u in targets:
+                if n in silent and p:
+                    _kick_script(n, p, why="校准后补踢")
     finally:
         _CALIBRATED.set()
 
@@ -6330,6 +6445,17 @@ def main():
                            f"自动修复还没试完就会把浏览器关掉，建议设成 {STALL_ALERT_MIN * 2} 以上")
     else:
         logger.info("  SC_IDLE_CLOSE_MIN = 0（未启用零输出止损：报不出完成的账号会挂到收工）")
+    if not SC_AUTO_UPDATE:
+        logger.info("  脚本版本 = 不自动更新（SC_AUTO_UPDATE=0，只在 --update-script 时手动更新）")
+    elif SC_DEPLOY_UPDATE:
+        logger.info("  脚本版本 = 每台浏览器起来后立即对齐源站最新"
+                    "（SC_DEPLOY_UPDATE=1，脚本猫就没可自己升的版本）")
+    else:
+        logger.info("  脚本版本 = 部署时只装扩展/授权，版本留到开跑前统一校准"
+                    "（SC_DEPLOY_UPDATE=0）")
+    logger.info("  脚本唤醒 = 部署完主动触发一次「立即运行」+ 每 30 分钟 @crontab"
+                if SC_KICK else
+                "  脚本唤醒 = 只靠 @crontab 定时唤醒（SC_KICK=0，不主动触发）")
     logger.info(f"  搜索参数请查看「脚本猫-微软积分商城签到脚本」的 UserConfig 页面配置")
     if not AI_HOTWORDS_ENABLE:
         logger.info("  每日搜索词 = 关闭（AI_HOTWORDS_ENABLE=0，脚本走自己的热搜链路）")
@@ -6628,11 +6754,14 @@ def main():
 
         # 🧩 新用户首次运行：用同目录 sc_deploy.py 装脚本猫扩展 + 源站脚本 + Cookie 授权
         #    已装过的账号这一步只做「确保启用/补授权」的轻量检查，不会重复安装。
-        #    版本校准**不在这里**做：挪到任务正式开跑前统一做一次（_pre_task_calibrate），
-        #    免得刚启动就 reload 打断脚本猫初始化，也免得每个账号各查一遍。
+        #    装完立刻把脚本对齐源站最新（SC_DEPLOY_UPDATE，默认开）：不这么做的话，
+        #    带着旧脚本起跑的账号会被脚本猫「静默更新」在运行中自己升级，升完 cron
+        #    不重新注册 → 该账号彻底静默（2026-12-09 dehongliu 就是这么丢了 74 分钟）。
+        #    SC_DEPLOY_UPDATE=0 时回到旧行为：版本留给开跑前校准统一做一次。
         if pid and port:
             try:
                 _ensure_script_deploy(name, user_dir, port)
+                _deploy_align_script(name, port, user_dir)
             except Exception as e:
                 logger.warning(f"⚠️ 账号 {name} 脚本猫部署失败（不影响任务继续）: {e}")
 
@@ -6681,6 +6810,14 @@ def main():
         if port and SC_LOG_CAPTURE:
             threading.Thread(target=_sc_watch, args=(name, port), name=f"sc-watch-{name}", daemon=True).start()
             logger.info(f"🐱 已挂载账号 {name} 的脚本猫日志采集（端口 {port}）")
+
+        # 👟 主动踢一脚（SC_KICK，默认开）：脚本是 @crontab 脚本，正常要等脚本猫每 30 分钟
+        #    唤醒一次；2026-12-09 实跑里两个账号从起来到收工一次都没被敲过门（4 小时零日志），
+        #    只能靠这里用脚本猫自己的「立即运行」通道让第一轮马上开始。
+        #    必须放在「日志采集已挂载」之后：这样脚本第一句「本轮进入执行流程」就能被采到。
+        #    也必须放在「已确认登录」之后：未登录就踢，会白跑一轮并触发错误通知。
+        if result.get("ok") and port:
+            _kick_script(name, port, why="部署完成")
 
         browsers.append((name, user_dir, pid, port, result))
         # 登记账号 → 浏览器（供任务完成后关闭对应浏览器）
@@ -6749,6 +6886,12 @@ def main():
                             # 15:00 唤醒仍报「Cookie 读取被拒绝或超时」。
                             try:
                                 _ensure_script_deploy(n, d, p, run=False)
+                                # 刚重启的无头实例同样是「干净的起点」，顺手对齐脚本版本，
+                                # 免得这个账号带着旧脚本一直跑到开跑前校准
+                                _deploy_align_script(n, p, d)
+                                # 登录完 = 这个账号真正可用，立刻踢一脚让它开跑，
+                                # 不用等下一次 @crontab 唤醒（10:40 登录完 11:00 才开跑不值得）
+                                _kick_script(n, p, why="登录完成")
                             except Exception as e:
                                 logger.warning(f"  ⚠️ 账号 {n} 登录后重新部署失败"
                                                f"（不影响任务继续）: {e}")

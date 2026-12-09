@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.3.18** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.33 | 第 3 行 `# @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.35 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.8 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
 
@@ -153,6 +153,8 @@
 | `STALL_ALERT_MIN` | `50` | 停摆告警（只提示，不关） |
 | `BROWSER_MAX_AGE_HOURS` | `6` | 浏览器最长寿命，超龄重启 |
 | `SC_AUTO_UPDATE` | `1` | 开跑前自动把脚本更新到源站最新 |
+| `SC_DEPLOY_UPDATE` | `1` | 每台浏览器起来、扩展/授权就绪后**立刻**把脚本对齐源站最新；`0`=只装扩展授权，版本留到开跑前统一校准 |
+| `SC_KICK` | `1` | 部署完 + 登录确认后主动让脚本猫「立即运行」一次（等同菜单里的 🚀）；`0`=只等 `@crontab` 每 30 分钟唤醒 |
 | `HEADLESS_MODE` | `auto` | `auto` / `always` / `gui` |
 | `DESKTOP_ENABLE` | `1` | 是否允许拉起 noVNC 桌面（登录用） |
 | `CDP_BASE_PORT` | `9222` | 每账号一个，依次 +1 |
