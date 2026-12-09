@@ -10,8 +10,8 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.3.18** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.35 | 第 3 行 `# @version` |
-| 部署工具 `tools/sc_deploy.py` | 1.1.8 | 第 3 行 `# @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.36 | 第 3 行 `# @version` |
+| 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
 
 > 版本号都在文件第一屏：脚本第 4 行、三个 py 第 3 行。一把抓：`grep -m1 -E '@version' microsoft-rewards.user.js tools/*.py`
@@ -669,7 +669,9 @@ https://gitea.zh-cc.top/lilonglong/microsoft_rewards/raw/branch/main/microsoft-r
 5. `git push origin main`
 6. 按改动范围部署：
    - 动了脚本 → 不用管，下次任务启动自动更新
-   - 动了 `tools/zy.py` / `sc_deploy.py` → 面板侧重新拉 `tools/zy.py`，存成 `启动浏览器_朱雀.py`
+   - 动了 `tools/zy.py` → 面板侧重新拉 `tools/zy.py`，存成 `启动浏览器_朱雀.py`
+   - 动了 `tools/sc_deploy.py` → 面板侧再拉一份 `tools/sc_deploy.py`，存成 `sc_deploy.py`
+     （zy.py 在容器里自动找同目录的它；**只换 zy.py 不换 sc_deploy.py，部署逻辑还是旧的**）
 7. 需要同步商店时再执行：`python tools/sc_sync.py --push --url <webhook>`
 
 > 第 2 步只升真改过的文件，别顺手把四个全升——那会让容器白跑一次脚本重装。

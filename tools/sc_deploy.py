@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.1.8   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.1.9   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 sc_deploy.py — 脚本猫（ScriptCat）扩展 + 脚本「一键部署 / 更新」工具（CDP，全程无 GUI）
 
@@ -61,7 +61,7 @@ sc_deploy.py — 脚本猫（ScriptCat）扩展 + 脚本「一键部署 / 更新
 
 # 项目版本号：与 microsoft-rewards.user.js @version / zy.py 保持一致，便于部署核对。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.1.8"
+__version__ = "1.1.9"
 
 import argparse
 import atexit
@@ -122,6 +122,29 @@ def _ports_from_map():
 RPC_PREFIX = "serviceWorker/script/"
 # 扩展页面路径随版本变化：1.5.x 是 src/options.html，更老的版本是 pages/manage.html
 EXT_PAGE_CANDIDATES = ["src/options.html", "pages/manage.html", "pages/options.html"]
+
+# 扩展的内部文档：**不是** UI 页面，既不能拿来做 RPC 转发，更不能当「僵尸页」关掉。
+#   脚本猫 MV3 的执行链是 SW -> offscreen（src/offscreen.html）-> sandbox，
+#   后台脚本与 @crontab 定时脚本全都跑在这个 offscreen 里的沙箱。
+#   2026-12-09 实跑：两个账号整场 0 条任务日志、runScript 连续 3 次 60 秒超时，
+#   而每次部署都有一行「关掉失效的扩展页面 .../src/offscreen.html」——
+#   宿主被我们自己拆了，cron 与「立即运行」自然都没人接。
+EXT_INTERNAL_DOCS = ("offscreen.html", "sandbox.html", "background.html")
+
+# 已经提示过「跳过内部文档」的端口，避免每轮都刷一行
+_INTERNAL_NOTED = set()
+
+
+def _is_ext_ui_page(url):
+    """是不是扩展的**界面**页面（options / manage）。
+
+    只认这类页面：RPC 转发用它，「僵尸页」回收也只回收它。
+    offscreen / sandbox 一律排除——那是脚本猫后台与定时脚本的执行宿主。
+    """
+    u = (url or "").lower()
+    if not u.startswith("chrome-extension://"):
+        return False
+    return not any(k in u for k in EXT_INTERNAL_DOCS)
 
 STORE_API = "https://scriptcat.org/api/v2/scripts/%s/code"   # 商店 API（仅历史对照，已不作为真源）
 # 脚本的唯一真源：Gitea raw。脚本猫的 checkUpdateUrl 直接指这里——
@@ -378,9 +401,17 @@ def ext_page_ws(port, auto_open=True, verbose=True, ext_id=None, log=None):
     """拿一个扩展页面 target 的 ws（用来发 chrome.runtime 消息）。没有就后台开一个。"""
     log = log or (print if verbose else (lambda *a, **k: None))
     targets = list_targets(port)
+    # 只挑「界面」页面：offscreen / sandbox 是脚本猫跑后台与定时脚本的宿主，
+    # 拿它转发 RPC 会绕开 SW 的正常链路，当僵尸页关掉更会把 cron 整个掐死。
+    for t in targets:
+        u = (t.get("url") or "")
+        if u.startswith("chrome-extension://") and not _is_ext_ui_page(u):
+            if port not in _INTERNAL_NOTED:
+                _INTERNAL_NOTED.add(port)
+                log("    ℹ️ 扩展内部文档不动它（后台/定时脚本宿主）: %s" % u.split("/")[-1])
     pages = [t for t in targets
              if t.get("type") == "page"
-             and (t.get("url") or "").startswith("chrome-extension://")
+             and _is_ext_ui_page(t.get("url"))
              and t.get("webSocketDebuggerUrl")]
     if ext_id:
         pages.sort(key=lambda t: 0 if ("//%s/" % ext_id) in (t.get("url") or "") else 1)
@@ -2115,7 +2146,14 @@ def grant_cookie(port, hosts=None, do_run=False, ext_id=None,
     return ok
 
 
-def run_script(port, ext_id=None, name_hint=SCRIPT_NAME_HINT, log=print, retries=3):
+def run_script(port, ext_id=None, name_hint=SCRIPT_NAME_HINT, log=print,
+               retries=2, rpc_timeout_ms=12000):
+    """让脚本猫立刻跑一次指定脚本（= 脚本猫菜单「立即运行」同一条 RPC）。
+
+    超时不算失败：这个 RPC 只有在脚本整轮跑完才可能返回，签到一轮动辄几十分钟，
+    所以「没返回」是常态而不是故障。真判断有没有跑起来要看脚本日志（zy.py 侧
+    「完全没跑」告警兜底）。超时后不再重试，免得把主流程一卡就是几分钟。
+    """
     ws = ext_page_ws(port, ext_id=ext_id, log=log)
     if not ws:
         return False
@@ -2126,13 +2164,19 @@ def run_script(port, ext_id=None, name_hint=SCRIPT_NAME_HINT, log=print, retries
             log("    [!] 没找到要运行的脚本: %s" % why)
             return False
         uuid = hit.get("uuid") or ""
-        for i in range(retries):
+        for i in range(max(1, retries)):
             # 注意：runScript 属于 runtime 组，不是 script 组，必须用完整 action
             ok, data = _unwrap(
-                rpc_action(sess, "serviceWorker/runtime/runScript", uuid, 60000), "runScript")
+                rpc_action(sess, "serviceWorker/runtime/runScript", uuid, rpc_timeout_ms),
+                "runScript")
             if ok:
                 return True
-            log("    [!] runScript 失败(%d/%d): %s" % (i + 1, retries, str(data)[:160]))
+            txt = str(data)
+            if txt.startswith("超时"):
+                log("    · runScript 已发出，%d 秒无返回（脚本整轮跑完才会回，属正常）"
+                    % (rpc_timeout_ms // 1000))
+                return True
+            log("    [!] runScript 失败(%d/%d): %s" % (i + 1, retries, txt[:160]))
             time.sleep(2)
         return False
     finally:

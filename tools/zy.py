@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.35   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.36   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.35"
+__version__ = "1.2.36"
 
 import os
 import re
@@ -3595,7 +3595,7 @@ def _kick_script(name: str, port: int, why: str = "") -> bool:
         return False
     tail = f"（{why}）" if why else ""
     try:
-        ok = sd.run_script(port, name_hint=SC_SCRIPT_NAME,
+        ok = sd.run_script(port, name_hint=SC_SCRIPT_NAME, retries=1,
                            log=lambda m: logger.info("    " + str(m).strip()))
     except Exception as e:
         logger.warning(f"  ⚠️ 账号 {name} 主动触发脚本异常{tail}（不影响任务继续）: {e}")
