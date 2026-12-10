@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.26
+// @version      1.3.27
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -10956,6 +10956,15 @@ const __scBgKeepAlive = (function() {
                    否则下一轮会被误当成「不是首轮」而给短预算、还可能被跳过。 */
                 RoundPlan.markWork();
                 roundWorked = true;
+                /* 下一段休息在**开跑时**就掷好并落盘（v1.3.27）：
+                   以前在轮末（finally）掷，掷完上下文立刻销毁 —— ScriptCat 的 GM 写是异步的，
+                   写没落盘就等于没写，下次醒来读到 0，于是「休息 1 个唤醒槽」形同虚设
+                   （12-10 14:59 报「休息 1 槽，15:30 开下一轮」，15:00 直接又开跑）。
+                   开跑时写，这个上下文还要活十几分钟，必定落盘。 */
+                try {
+                    this.preRestSlots = RoundPlan.rollRest();
+                    RoundPlan.setRest(this.preRestSlots);
+                } catch (_) {}
                 /* 交卷型任务：每项一个独立的「当天第几轮」槽位，散着做。
                    同一轮可以撞上多项（满额 30 分钟装得下），不等排期就不查接口。
                    签到固定第 1 轮，当天签过就不再进候选。 */
@@ -11438,8 +11447,13 @@ const __scBgKeepAlive = (function() {
                        18 点后的唤醒由 decide 直接放行，这里的值不会被用上。
                        没走到任务阶段（出口检测失败、时段外）不排休息，下一轮立刻重试。 */
                     if (roundWorked) {
-                        const restSlots = RoundPlan.rollRest();
-                        RoundPlan.setRest(restSlots);
+                        /* 用开跑时预先掷好并已落盘的那个值（v1.3.27），这里只负责说清楚几点开跑。
+                           兜底：万一 preRestSlots 没设（老路径 / 异常），读存储里的现值，
+                           绝不在轮末再掷一次 —— 轮末的写有机会丢。 */
+                        const restSlots = (typeof this.preRestSlots === "number")
+                            ? this.preRestSlots
+                            : RoundPlan.restLeft();
+                        this.preRestSlots = null;
                         const wakeAt = Sched.nextWakeAt(Date.now());
                         if (RoundPlan.isTail(wakeAt)) {
                             /* 收尾时段（默认 18 点后）decide() 直接放行休息，这里排的槽根本用不上。
@@ -12428,6 +12442,11 @@ const __scBgKeepAlive = (function() {
                跳过 = 只写心跳、打一行日志就退出：不开标签页、不发任何请求、不认领。
                收尾时段（默认 18 点后）和当天第一轮一律放行。 */
             const sd = RoundPlan.decide(now);
+            /* 判定依据单独打一行（v1.3.27）：以后「该休息却开跑了」不用再靠猜。
+               之前只能从「有没有 💤 那行」反推，而缺这行既可能是判定放行、也可能是写丢了。 */
+            Utils.log("🗓️", `轮间判定：${sd.skip ? "跳过本轮" : "开跑"}（${sd.why}）`
+                + ` · 休息槽剩 ${RoundPlan.restLeft()} · 今日已跑 ${RoundPlan.workedToday() ? "是" : "否"}`
+                + ` · 收尾时段 ${RoundPlan.isTail(now) ? "是" : "否"}`);
             if (sd.skip) {
                 RoundPlan.setRest(sd.rest);
                 GM_setValue("Config.cronLastRun", now);
