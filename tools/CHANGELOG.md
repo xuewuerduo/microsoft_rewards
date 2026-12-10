@@ -15,7 +15,61 @@
 
 ---
 
-## v1.3.23 · 2026-12-10（脚本本体：Edge 上报间隔加入随机）
+## v1.3.24 · 2026-12-10（脚本本体：Edge「已完成」通知每天只发一次）
+
+> `microsoft-rewards.user.js` 1.3.23 → **1.3.24**。没动 `zy.py` / `sc_deploy.py` / 镜像。
+> 上报节奏一行未改（仍是 v1.3.23 的 5~7 分钟随机、6 档）。
+
+### 一、现象
+
+12-10 实跑里 long 账号推了两遍同一件事：
+
+```
+[13:07:49] 🌐 Edge 浏览连签任务已完成！（今日 30 分钟浏览已记账）
+[13:33:12] 🌐 Edge 浏览连签任务已完成！（今日 30 分钟浏览已记账）
+```
+
+### 二、根因（不是标志位写错，是状态块被旧副本覆盖）
+
+`notified` 存在 `Config.edge` 这一整块 JSON 里，而这块是**多上下文读-改-写**的：
+轮内心跳（`EdgePacer.maybeReport`）和任务顺序最后的「Edge」步骤各调一次 `state()`，
+`state()` 每次从 `GM_getValue` 拼一个**新对象**（不是引用）。于是：
+
+1. A 拿到 `notified=false` 的副本，命中 `profile.complete=true` 分支；
+2. B 同时也拿到 `notified=false` 的副本；
+3. A 整块写回 `notified=true`；
+4. B 把它手里那份**旧副本**整块写回，`true` 被覆盖成 `false`；
+5. 下一轮读回 `false`、`complete` 仍是 true → 再推一遍。
+
+只有 `complete` 早已为 true 的账号才看得出来（long）；dehongliu 是 0/30 起步走上报路径，推一次就收工。
+
+### 三、改法
+
+| 位置 | 改动 |
+|---|---|
+| `EdgeStreak.notifyDone` | 判重改看独立键 `Config.edgeNotifiedDate`（值 = 今日 `getTodayNum()`） |
+| 同上 | 「今天已通知」时**不早退**，仍补写 `st.notified = true` 并 save，免得别的路径又读出 false |
+| `step()` 的「本地完成但服务端未确认」分支 | 重置时一并清 `Config.edgeNotifiedDate`，重报一轮后再通知 |
+| `DAILY_KEYS` | 加 `Config.edgeNotifiedDate`，搜索冷却软重置时随今日进度一起清 |
+
+`st.notified` 保留（老状态兼容 + 汇总用），但不再是唯一判据。
+
+### 四、验证
+
+`/tmp/edge_notify_1324_test.js`（从真实源码抠 `notifyDone` 方法体执行）**6/6**：
+
+- 同日连调两次 → 只打 1 条；
+- 把 `Config.edge` 整块删掉再调 → 同日仍不重复；
+- 跨天 → 恢复通知，且当天仍只 1 次；
+- 清 `edgeNotifiedDate`（完成被否决重来）→ 可再通知。
+
+`node --check` / `version_sync --check` 全绿。
+
+### 五、下次看日志该看哪一行
+
+同一天里 `🌐 Edge 浏览连签任务已完成！` 只应出现**一次**；出现两次就是回归。
+
+---
 
 > `microsoft-rewards.user.js` 1.3.22 → **1.3.23**。没动 `zy.py` / `sc_deploy.py` / 镜像。
 

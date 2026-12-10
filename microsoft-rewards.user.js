@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.23
+// @version      1.3.24
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -8613,8 +8613,19 @@ const __scBgKeepAlive = (function() {
                 && !!(p.attributes.offerid && p.attributes.report_offer_type)) || null;
         },
 
+        /* 「已完成」只通知一次，但判定不能只靠 st.notified（v1.3.24）。
+           Config.edge 这一整块会被多上下文读-改-写：轮内心跳（EdgePacer）和
+           任务顺序里的 Edge 步骤各自 state() 拿一份副本，A 读到 notified=false、
+           B 写 true，A 再整块写回就把 true 覆盖成 false —— 下一轮 profile 又是
+           complete=true，于是又打一遍「任务已完成」（12-10 long 账号 13:07:49
+           与 13:33:12 重复两次就是这个）。改成独立日切键，谁覆盖都盖不掉。 */
         notifyDone(st) {
-            if (st.notified) return;
+            const today = String(Utils.getTodayNum());
+            if (String(GM_getValue("Config.edgeNotifiedDate", "")) === today) {
+                if (!st.notified) { st.notified = true; this.save(st); }
+                return;
+            }
+            GM_setValue("Config.edgeNotifiedDate", today);
             st.notified = true;
             this.save(st);
             Utils.log("🌐", `Edge 浏览连签任务已完成！（今日 ${EDGE.TARGET_MINUTES} 分钟浏览已记账）`);
@@ -8720,6 +8731,8 @@ const __scBgKeepAlive = (function() {
             if (st.complete) {
                 Utils.log("🟡", "Edge 浏览连签：本地标记已完成但服务端未确认，重新累计");
                 st.complete = false; st.count = 0; st.last = 0; st.extra = 0; st.notified = false;
+                /* 又要从头报一遍 → 完成通知也放开（独立日切键一起清） */
+                try { GM_setValue("Config.edgeNotifiedDate", ""); } catch (_) {}
                 /* 重来一轮 = 重新计时，第 1 次上报照样要等满一个窗口（随机值也重掷） */
                 st.startAt = 0; st.jitterMs = 0;
                 this.save(st);
@@ -11660,7 +11673,7 @@ const __scBgKeepAlive = (function() {
     const DAILY_KEYS = [
         "Config.tasks", "Config.signPoint",
         "Config.dailySetProcessed", "Config.dailySetDoneDate", "Config.doneDate",
-        "Config.edge", "Config.monthlyState", "Config.intlDailyDate",
+        "Config.edge", "Config.edgeNotifiedDate", "Config.monthlyState", "Config.intlDailyDate",
         "Config.searchGuard",
     ];
 

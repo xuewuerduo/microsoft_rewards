@@ -9,7 +9,7 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.23** | 第 4 行 `// @version` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.24** | 第 4 行 `// @version` |
 | 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.37 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
@@ -644,7 +644,10 @@ Edge 客户端每次搜索都会自动往 Bing URL 上注入的 partner code（�
   代价是 6 次做完落在 30~42 分钟，而不是正好 30 分钟；
 - 任务跑得再快也不会 6 分钟报两次 —— 没过去的时间不许预支，也不许补发；
 - Edge 不挂在搜索收尾上（`quickFinish` 已删除），只由轮内心跳（每 20 秒检查一次，
-  到点才报）和任务顺序里独立的「Edge」这一步触发。
+  到点才报）和任务顺序里独立的「Edge」这一步触发；
+- 「任务已完成」通知**每天只发一次**（v1.3.24）：判重看独立的 `Config.edgeNotifiedDate`，
+  不再只看存在 `Config.edge` 里的 `notified` —— 那块状态会被轮内心跳和任务步骤两个上下文
+  各自整块读-改-写，旧副本能把 `true` 覆盖回 `false`，于是同一件事跨轮再推一遍。
 
 本机想复现/验证：`python tools/edge_minutes_test.py --report --count 6 --interval 300`
 （用已登录 profile 的副本起独立浏览器，一次 `amount=1` 看面板是否 +5 分钟），
