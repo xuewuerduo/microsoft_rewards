@@ -10,16 +10,17 @@ DAPI 里读不到这条活动的分钟进度：`progress/max` 中途恒为 0（�
 和面板的分钟数。
 
 2026-12-10 用它测出来的口径：
-    一次 amount=5 → 面板 +25 分钟（= amount × report_per_minutes），
-    DAPI progress 仍 0、complete 仍 False；
-    再报一次到 30/30，complete 转 True，积分 +5。
+    `amount` 是「计费窗口个数」，一个窗口 = 活动属性 `report_per_minutes`（=5 分钟）。
+    只发一次 amount=5 → 面板 0/30 → 25/30（= amount × report_per_minutes），
+    DAPI progress 仍 0、complete 仍 False；再报一次到 30/30，complete 转 True，积分 +5。
+    所以脚本的正常节奏是 amount=1（+5 分钟）× 6 次，而不是一次报 5。
 
 用法
 ----
     python3 tools/edge_minutes_test.py                       # 只读：起点快照 + 面板分钟
-    python3 tools/edge_minutes_test.py --report --count 1    # 报一次，回读面板
+    python3 tools/edge_minutes_test.py --report --count 1    # 报一次（默认 amount=1 → +5 分钟）
     python3 tools/edge_minutes_test.py --report --count 6 --interval 300
-                                                             # 每 5 分钟一次，共 6 次
+                                                             # 每 5 分钟一次，共 6 次（脚本节奏）
 
 约定
 ----
@@ -96,7 +97,8 @@ def main():
     ap.add_argument("--report", action="store_true", help="真的发上报")
     ap.add_argument("--count", type=int, default=1, help="上报次数")
     ap.add_argument("--interval", type=int, default=300, help="两次上报间隔秒数")
-    ap.add_argument("--amount", type=int, default=5, help="每次上报的 amount")
+    ap.add_argument("--amount", type=int, default=1,
+                    help="每次上报的 amount（= 计费窗口个数，1 → 记 report_per_minutes 分钟）")
     args = ap.parse_args()
 
     major = et.chromium_version()

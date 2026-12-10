@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.20
+// @version      1.3.21
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -352,14 +352,15 @@ const __scBgKeepAlive = (function() {
 
     /* 一次性策略落地（v1.3.19）：把「Edge 浏览连续打卡」重新打开。
        v1.3.8 曾显式关掉它，理由是 edge_browsing_streak 长期 0/30「上报被接受但分钟数
-       不推进」。2026-12-09 本机实测找到了真正的根因：
-         服务端把上报里的 amount 当「分钟数」记账，而 reportEdgeActivity 一直发
-         amount:1（活动属性 report_per_minutes=5），于是只落一条 q:1 / p:0 的 activity，
-         一分钟都不记 —— 改成 amount=report_per_minutes(5) 才真的记 5 分钟。
-       面板核对（12-10 实测）：这个活动要「每天 30 分钟」，而服务端记的分钟 =
-       amount × report_per_minutes —— amount=5 一次就记 25 分钟（0/30 → 25/30），
-       再报一次到 30/30 时 complete 才翻 true。所以「报一次就完成」不能自己假定，
-       必须等服务端 complete；v1.3.20 起 quickFinish 直接转调 run()，由它判定。
+       不推进」。12-10 本机实测把口径钉死了：
+         amount 是「计费窗口个数」，一个窗口 = 活动属性里的 report_per_minutes（=5 分钟）。
+         amount=1 → 记 5 分钟；amount=5 → 一次记 25 分钟（面板 0/30 → 25/30，可复现）；
+         攒满 30 分钟 complete 才翻 true。
+       所以「每次 5 分钟」就是 amount:1、一天 6 次；v1.3.19 / 1.3.20 用的是
+       amount=intervalMin(5)，等于一次冒充 25 分钟浏览，v1.3.21 已改回 amount:1。
+       真正让这个任务长期 0/30 的不是 amount，而是脚本自己：它把 DAPI 的 progress
+       （积分口径，恒 0）当分钟进度，一次上报没涨就判「活动不认账」当天放弃 ——
+       于是每天都是第 1 次上报后就放弃，永远停在 5/30。
        老 profile 的 GM 存储里 Tasks.edge 已经被写成 false，光改 UserConfig 的 default
        不生效，所以这里显式写回 true。带独立版本标记，只跑一次：以后在面板手动关掉不会被反复覆盖。 */
     (() => {
@@ -4082,12 +4083,12 @@ const __scBgKeepAlive = (function() {
             }
         },
 
-        /* amount 是「分钟数」，不是「第几次」——2026-12-09 本机实测：
-           amount:1 → 服务端只落一条 q:1 / p:0 的 activity，一分钟都不记；
-           amount:report_per_minutes(=5) → 这一笔记 5 分钟。
-           注意：服务端记的分钟 = amount × report_per_minutes（实测 amount=5 → 25 分钟），
-           所以 amount=5 不等于「做完」；complete 只有攒满 30 分钟才会翻 true。
-           这里必须传当前窗口的分钟数，别再用固定 1。 */
+        /* amount 是「计费窗口个数」，不是分钟数，也不是「第几次」。
+           12-10 本机实测（同一账号 0/30 起步、只发一次）：
+             amount=5 → 面板 0/30 → 25/30，DAPI 的 progress 仍是 0（那是积分口径）；
+             再来一次才到 30/30，complete 这时才翻 true。
+           即：记进服务端的分钟 = amount × report_per_minutes(5)。
+           所以「每次真浏览 5 分钟」就传 amount:1，一天 6 次；传 5 等于一次冒充 25 分钟。 */
         async reportEdgeActivity({ offerid, type, region, amount }) {
             const qty = Math.max(1, Math.round(Number(amount) || 1));
             try {
@@ -8542,6 +8543,13 @@ const __scBgKeepAlive = (function() {
                 attr.targetMinutes, attr.totalMinutes);
             const sane = (v, limit) => (v != null && v >= 0 && v <= limit);
             if (sane(cur, 24 * 60)) st.serverMin = cur;
+            else {
+                /* 这个活动服务端压根不回分钟字段（只回 complete），DAPI 的 progress 是积分口径。
+                   所以按「已上报次数 × 每窗分钟数」折算一份本地分钟进度，
+                   否则汇总会永远显示 0/30（面板却已经 25/30），看起来像没记账。 */
+                st.serverMin = Math.min(EDGE.TARGET_MINUTES,
+                    (Number(st.count) || 0) * Math.max(1, Number(st.intervalMin) || 5));
+            }
             if (sane(max, 24 * 60) && max > 0) st.serverMax = max;
             /* 服务端没给可信分钟数时，目标时长就是活动规定的 30 分钟。
                绝不让积分值（120）混进来当分母。 */
@@ -8756,10 +8764,11 @@ const __scBgKeepAlive = (function() {
                 return { done: false, count: 0, total, waitMs: 0 };
             }
 
-            /* 上报前记下服务端回读到的分钟进度，作为「服务端认不认账」的基准。 */
-            const beforeMin = Number(st.serverMin) || 0;
+            /* 一次上报 = 一个计费窗口（report_per_minutes，通常是 5 分钟）。
+               amount 传窗口个数：传 1 → 记 5 分钟；传 5 → 服务端直接记 25 分钟（12-10 实测）。
+               一天 30 分钟 = 6 次 × amount:1，这才对得上「真的在浏览」。 */
             const res = await API.reportEdgeActivity({
-                offerid: st.offerid, type: st.type, region, amount: st.intervalMin
+                offerid: st.offerid, type: st.type, region, amount: 1
             });
             const code = (res && typeof res.code === "number") ? res.code : -1;
             if (code !== 0) {
@@ -8771,8 +8780,10 @@ const __scBgKeepAlive = (function() {
             st.sync = Date.now();
             if (!dup) st.count = Math.min(st.count + 1, total);
             this.save(st);
+            const minsNow = Math.min(EDGE.TARGET_MINUTES, st.count * Math.max(1, st.intervalMin));
             Utils.log(dup ? "🟡" : "🟢",
-                `Edge 浏览连签：第 ${st.count}/${total} 次上报${dup ? "（被判重，未记账）" : "已记账"}`);
+                `Edge 浏览连签：第 ${st.count}/${total} 次上报${dup ? "（被判重，未记账）" : "已记账"}`
+                + `（累计约 ${minsNow}/${EDGE.TARGET_MINUTES} 分钟）`);
 
             await Utils.delay(Utils.randomRange(2000, 4000));
             const after = await API.getEdgeProfile(region);
@@ -8786,20 +8797,11 @@ const __scBgKeepAlive = (function() {
                 this.notifyDone(st);
                 return { done: true, count: total, total, waitMs: 30 * 60 * 1000 };
             }
-            /* 止损：上报已被接受（code=0，非失败），但服务端分钟进度一点没涨。
-               说明这个活动对当前账号/地区不认账，继续上报只是白刷接口 ——
-               当天直接放弃，明天 state() 按日期自然重置后自动重试。
-               ⚠ 只在确实读到了服务端 promo 时才判，避免「服务端没返回」被误判成不认账。
-               ⚠ v1.3.19：必须报满一轮（count >= total）才判 —— 这个活动服务端只回
-                 complete（不推进 minutesProgress），单次上报没变就放弃会把自己憋死。 */
-            const afterMin = Number(st.serverMin) || 0;
-            if (afterPromo && afterMin <= beforeMin && st.count >= total) {
-                st.giveUp = true;
-                st.sync = Date.now();
-                this.save(st);
-                Utils.log("🟡", `Edge 浏览连签：已上报 ${st.count}/${total} 次，服务端仍未确认完成—— 判定活动不认账，今日放弃（明日自动重试）`);
-                return { done: false, skipped: true, count: st.count, total, waitMs: 6 * 60 * 60 * 1000 };
-            }
+            /* 止损（v1.3.21 重新划口径）：以前这里是「上报后 DAPI 的 progress 没涨就判
+               活动不认账、当天放弃」。但 DAPI 的 progress 是积分口径（本活动恒为 0），
+               分钟数根本不在这里返回 —— 于是每轮第 1 次上报后就自我放弃，任务永远停在 5/30。
+               现在只认两件事：服务端 complete；以及「报满 total 次仍未完成」时交给上面的
+               重试轮（MAX_EXTRA_ROUNDS）再去攒一遍。这里不再提前判死。 */
             this.save(st);
             return {
                 done: false, count: st.count, total,
