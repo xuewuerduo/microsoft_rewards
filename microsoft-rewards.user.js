@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.19
+// @version      1.3.20
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -350,12 +350,16 @@ const __scBgKeepAlive = (function() {
         } catch (_) {}
     })();
 
-    /* 一次性策略落地（v1.3.19）：把「Edge 浏览连签」重新打开。
+    /* 一次性策略落地（v1.3.19）：把「Edge 浏览连续打卡」重新打开。
        v1.3.8 曾显式关掉它，理由是 edge_browsing_streak 长期 0/30「上报被接受但分钟数
        不推进」。2026-12-09 本机实测找到了真正的根因：
          服务端把上报里的 amount 当「分钟数」记账，而 reportEdgeActivity 一直发
          amount:1（活动属性 report_per_minutes=5），于是只落一条 q:1 / p:0 的 activity，
-         一分钟都不记；把 amount 改成 report_per_minutes 后，complete 立刻 False→True。
+         一分钟都不记 —— 改成 amount=report_per_minutes(5) 才真的记 5 分钟。
+       面板核对（12-10 实测）：这个活动要「每天 30 分钟」，而服务端记的分钟 =
+       amount × report_per_minutes —— amount=5 一次就记 25 分钟（0/30 → 25/30），
+       再报一次到 30/30 时 complete 才翻 true。所以「报一次就完成」不能自己假定，
+       必须等服务端 complete；v1.3.20 起 quickFinish 直接转调 run()，由它判定。
        老 profile 的 GM 存储里 Tasks.edge 已经被写成 false，光改 UserConfig 的 default
        不生效，所以这里显式写回 true。带独立版本标记，只跑一次：以后在面板手动关掉不会被反复覆盖。 */
     (() => {
@@ -4079,9 +4083,11 @@ const __scBgKeepAlive = (function() {
         },
 
         /* amount 是「分钟数」，不是「第几次」——2026-12-09 本机实测：
-           amount:1 → 服务端只落一条 q:1 / p:0 的 activity，progress 一动不动；
-           amount:report_per_minutes(=5) → complete 立刻 False→True。
-           所以这里必须传当前窗口的分钟数，别再用固定 1。 */
+           amount:1 → 服务端只落一条 q:1 / p:0 的 activity，一分钟都不记；
+           amount:report_per_minutes(=5) → 这一笔记 5 分钟。
+           注意：服务端记的分钟 = amount × report_per_minutes（实测 amount=5 → 25 分钟），
+           所以 amount=5 不等于「做完」；complete 只有攒满 30 分钟才会翻 true。
+           这里必须传当前窗口的分钟数，别再用固定 1。 */
         async reportEdgeActivity({ offerid, type, region, amount }) {
             const qty = Math.max(1, Math.round(Number(amount) || 1));
             try {
@@ -8570,57 +8576,40 @@ const __scBgKeepAlive = (function() {
             Utils.log("🌐", `Edge 浏览连签任务已完成！（今日 ${EDGE.TARGET_MINUTES} 分钟浏览已记账）`);
         },
 
-        /* 搜索收尾顺手做掉「Edge 浏览连签」（v1.3.19）。
+        /* 搜索收尾顺手推一把「Edge 浏览连续打卡」（v1.3.20）。
 
-           实测（2026-12-09 本机）：服务端把 amount 当分钟数，一次
-           amount=report_per_minutes(5) 的上报就能让 complete 变 true ——
-           也就是说这项根本不需要单独等一个 5 分钟窗口、单独占一个任务步骤。
-           放在搜索收尾做，是因为这时 token、出口、浏览器都热着，几乎零额外开销。
+           这个活动的真实口径（2026-12-09 用面板截图核对）：
+             · 面板写「每天使用 Edge 浏览 30 分钟」，进度是「分钟: 30/30」；
+             · 服务端 report_per_minutes = 5 → 一次上报只记 5 分钟；
+             · 所以要 6 次 × 5 分钟、每 5 分钟一次，才可能凑满 30 分钟。
+           v1.3.19 曾在这里「一次 amount=5 就判完成」，是错的：那只是往 30 分钟里
+           加 5 分钟，把 5/30 当成 30/30 收工。今天能到 30/30，是之前几次上报累计出来的。
 
-           失败/拿不到活动就安静返回 false：末尾那条独立 Edge 步骤仍会照旧重试，
-           这里只是「能顺手做掉就做掉」。 */
+           这里不再自己算账，直接交给 run()：它自带
+             · enabled / token / 锁（不会和心跳上的 EdgePacer 重复上报）
+             · 5 分钟窗口节流（没到点安静返回，不连发）
+             · 判重、跨轮累计、服务端 complete 回读
+           到点就报一次，没到点什么都不做 —— 搜索收尾只是「顺手多给一个触发时机」。 */
         async quickFinish(tag = "") {
             try {
                 if (!this.enabled()) return false;
                 const st = this.state();
+                if (st.complete) return true;
                 if (st.giveUp) return false;
-                if (st.complete && Date.now() - st.sync < 2 * 60 * 60 * 1000) return true;
-                if (!RewardsAuto.state.token) {
-                    const ok = await API.renewToken();
-                    if (!ok || !RewardsAuto.state.token) return false;
-                }
-                const region = API.edgeRegion();
-                const profile = await API.getEdgeProfile(region);
-                const promo = profile ? this.findPromotion(profile) : null;
-                if (!promo) return false;
-                const attr = promo.attributes || {};
-                if (String(attr.complete).toLowerCase() === "true") {
-                    st.complete = true;
-                    st.sync = Date.now();
-                    st.count = st.total || st.count;
-                    this.save(st);
+                const before = Number(st.count) || 0;
+                await this.run();
+                const after = this.state();
+                if (after.complete && !st.complete) {
+                    Utils.log("🌐", `Edge 浏览连续打卡：${tag ? tag + "时" : ""}服务端已确认完成`
+                        + `（第 ${after.count} 次上报，累计 ${EDGE.TARGET_MINUTES} 分钟已满）`);
                     return true;
                 }
-                const offerid = String(attr.offerid || "").trim();
-                if (!offerid) return false;
-                const interval = this.intervalOf(attr);
-                const res = await API.reportEdgeActivity({
-                    offerid, type: this.typeOf(attr), region, amount: interval
-                });
-                if (!res || res.code !== 0) return false;
-                const after = await API.getEdgeProfile(region);
-                const p2 = after ? this.findPromotion(after) : null;
-                if (p2) this.syncFromPromo(st, p2);
-                if (!p2 || String((p2.attributes || {}).complete).toLowerCase() !== "true") return false;
-                st.complete = true;
-                st.count = st.total || st.count;
-                st.sync = Date.now();
-                this.save(st);
-                this.notifyDone(st);
-                Utils.log("🌐", `Edge 浏览连签：${tag ? tag + "时" : ""}顺带完成`
-                    + `（一次上报 ${interval} 分钟，服务端已确认）`);
-                return true;
-            } catch (e) {
+                if ((Number(after.count) || 0) > before) {
+                    Utils.log("🌐", `Edge 浏览连续打卡：${tag ? tag + "时" : ""}已上报第 `
+                        + `${after.count}/${after.total || "?"} 次（服务端尚未确认完成）`);
+                }
+                return false;
+            } catch (_) {
                 return false;
             }
         },
@@ -8658,8 +8647,8 @@ const __scBgKeepAlive = (function() {
                 st.startAt = Date.now();
                 this.save(st);
                 const win = Math.max(1, st.intervalMin);
-                Utils.log("🌐", `Edge 浏览连签：开始累计，${st.total} 次 × 每次 ${win} 分钟`
-                    + `（第 1 次将在约 ${win} 分钟后上报）`);
+                Utils.log("🌐", `Edge 浏览连签：开始累计，每 ${win} 分钟上报一次（最多 ${st.total} 次，`
+                    + `服务端累计满 ${EDGE.TARGET_MINUTES} 分钟即完成；第 1 次约 ${win} 分钟后）`);
                 return { done: false, count: 0, total: st.total, waitMs: win * 60 * 1000 };
             }
             if (!RewardsAuto.state.token) {
@@ -8726,8 +8715,8 @@ const __scBgKeepAlive = (function() {
                 st.startAt = Date.now();
                 this.save(st);
                 const win = Math.max(1, st.intervalMin);
-                Utils.log("🌐", `Edge 浏览连签：开始累计，${total} 次 × 每次 ${win} 分钟`
-                    + `（第 1 次将在约 ${win} 分钟后上报）`);
+                Utils.log("🌐", `Edge 浏览连签：开始累计，每 ${win} 分钟上报一次（最多 ${total} 次，`
+                    + `服务端累计满 ${EDGE.TARGET_MINUTES} 分钟即完成；第 1 次约 ${win} 分钟后）`);
                 return { done: false, count: 0, total, waitMs: win * 60 * 1000 };
             }
             {
@@ -10920,9 +10909,10 @@ const __scBgKeepAlive = (function() {
                             catch (e) { Utils.log("🟡", `热搜词准备失败：${e && e.message ? e.message : e}`); }
                         }
                         await withRetry(() => this.doSearch(roundDeadline), "搜索");
-                        /* Edge 连签只有一次 5 分钟上报就能完成，借搜索收尾顺手做掉：
-                           token / 出口 / 浏览器都是热的，省掉它自己那一个 5 分钟等待窗口。
-                           做成了末尾的独立 Edge 步骤会直接判「已完成」，没做成它会照旧重试。 */
+                        /* Edge 浏览连续打卡要「每天 30 分钟」，服务端一次只记 5 分钟
+                           （6 次 × 5 分钟）。借搜索收尾多给一个触发时机：
+                           run() 自带 5 分钟窗口节流，没到点什么都不做，
+                           到点就报一次，和心跳上的 EdgePacer 共用同一把锁。 */
                         try { await EdgeStreak.quickFinish("搜索收尾"); } catch (_) {}
                     } },
                     { name: "连签检测", run: async () => {

@@ -9,7 +9,7 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.19** | 第 4 行 `// @version` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.20** | 第 4 行 `// @version` |
 | 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.37 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
@@ -55,6 +55,7 @@
 | `tools/hotwords_probe.py` | **只验证搜索词**：读同一份 `AI_CONFIG`，打印每号完整词表，不启动浏览器、不写容器目录 |
 | `tools/edge_local_test.py` | **只验证 Edge 连签上报**：用已登录 profile 的副本起 chromium，静默取 token，读 Edge 通道 + 逐组试上报，认「回读 progress/complete」不认 HTTP 200 |
 | `tools/search_local_test.py` | **只验证 PC 搜索记账**：同样的 profile 副本起 chromium，真搜一次走「取 IG → ncheader → reportActivity」，认「面板 PCSearch 计数器涨了」不认 HTTP 200 |
+| `tools/edge_minutes_test.py` | **只验证 Edge 连签的分钟数**：DAPI 读不到分钟（`progress` 中途恒 0），所以同时抓面板「Microsoft Edge / 分钟: x/30」。`--report --count N --interval 300` 可模拟每 5 分钟报一次 |
 | `tools/CHANGELOG.md` | 每个版本的改动说明（改了什么/为什么/怎么验证） |
 | `build/` | 朱雀镜像构建物（Dockerfile、浏览器启动脚本、扩展包） |
 | `docs/` | 调度与节拍说明 |
@@ -612,19 +613,32 @@ Edge 客户端每次搜索都会自动往 Bing URL 上注入的 partner code（�
 注意：Edge 独有请求头（`sec-ms-gec` 等）**没有伪造** —— 实测它每次启动浏览器都重新生成，
 写死反而会露馅，所以这一项留空。
 
-**「Edge 浏览连签」为什么一直 0/30？**
-v1.3.19 已修，根因是 `amount` 的单位搞错了：服务端把上报里的 `amount` 当**分钟数**记账，
-而脚本一直发 `amount: 1`（活动属性里 `report_per_minutes = 5`），所以每次只落一条
-`q:1 / p:0` 的 activity，一分钟都不记；接着脚本自己那套「上报被接受但进度不推进 → 判定不认账」
-的止损就每天放弃一次，于是永远 0/30。
+**「Edge 浏览连续打卡」为什么一直 0/30？**
+两个坑叠在一起，v1.3.20 起都清楚了（12-10 真机实测）：
 
-现在两处改动：
-1. `amount` 改成 `report_per_minutes`（默认 5）—— 一次上报 `complete` 就直接 `False→True`；
-2. 不再为它单独等一个 5 分钟窗口：**搜索任务收尾时顺手报一次**（那时 token / 出口 / 浏览器都是热的），
-   末尾那条独立的 Edge 步骤只在没做成时兜底重试。
+1. **DAPI 的 `progress / max` 不是分钟**：中途永远 0，只在「当天完成」那一刻跳一下
+   （实测 0 → 5）。脚本早期拿它当「今天浏览了几分钟」，于是每轮都判定「上报被接受但进度未推进」
+   → 当天下班，看起来就是永远 0/30。
+2. **一次上报记的分钟 = `amount × report_per_minutes`**：活动属性 `report_per_minutes = 5`，
+   所以 `amount=5` 一次记 **25 分钟**，不是 5 分钟（12-10 实测：0/30 → 25/30）。
+
+实测同一天、同一账号（重置后的全新状态）：
+
+| 动作 | 面板分钟 | DAPI `progress` | `complete` | 积分 |
+|---|---|---|---|---|
+| 起点 | 0/30 | 0 | False | 3801 |
+| `amount=5` ×1 | **25/30** | 0 | False | 3801 |
+| `amount=5` ×1 | **30/30** | 5 | **True** | 3806 (+5) |
+
+`complete` 只在攒满 30 分钟时才翻。所以脚本现在的做法是：**每 5 分钟窗口上报一次、
+最多 6 次、服务端一说 `complete` 就停**，`quickFinish` 只是转调 `run()`（共用
+`Config.edgeLock`，不会和心跳上的 `EdgePacer` 重复上报）。按上面的实测，
+正常两三次就够，不是「一次刷满 30 分钟」。
 
 本机想复现/验证：`python tools/edge_local_test.py --variants`（用已登录 profile 的副本，
 逐组 payload 试上报并回读 `progress/complete`，不动你正在用的浏览器）。
+分钟数只能在面板 `rewards.bing.com/dashboard` 的「Microsoft Edge / 分钟: x/30」上看，
+DAPI 里读不到。
 
 **`💤 轮间休息中（本次是最后一个槽，下一次唤醒正常开跑）` 是出错了吗？**
 不是。休息槽是「醒来一行日志就退出」，这句话表示这次休息是本轮的最后一次，下一次唤醒就正常开跑。
