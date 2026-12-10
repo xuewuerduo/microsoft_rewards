@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.25
+// @version      1.3.26
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -11885,14 +11885,26 @@ const __scBgKeepAlive = (function() {
     };
 
     /* ══ 定时（cron）模式 ══
-       @crontab 每 30 分钟唤醒一次，全天 0-23 点：一次唤醒 = 一轮，开跑前随机等 0~5 分钟。
+       @crontab 每 30 分钟唤醒一次，全天 0-23 点：一次唤醒 = 一轮，
+       开跑前按「账号车道 + 抖移」错开整点（默认 20 秒~3 分 50 秒）。
        cron 不能写 9-23 时段（写死在元数据里，面板改了就错位），由脚本按 Config.winTime 判断。
        浏览器关闭时不会触发。 */
     const CRON_WAKE_MS = 30 * 60 * 1000;
     const CRON_PERIOD = 30 * 60 * 1000;
-    /* 开跑前随机等 0~5 分钟：只把起跑时刻在 30 分钟槽内后移，
-       两次开跑的间隔仍是 30 分钟（cron 每 30 分钟唤醒一次）。 */
-    const CRON_JITTER = 5 * 60 * 1000;
+    /* 开跑偏移：只把起跑时刻在 30 分钟槽内后移，
+       两次开跑的间隔仍是 30 分钟（cron 每 30 分钟唤醒一次）。
+
+       v1.3.26 起改成「账号车道 + 轮内抖动」，不再是纯 0~5 分钟随机：
+       ① 纯随机偶尔掷到 0~5 秒，就等于准点开跑（2026-12-10 14:00:00 那次就是），
+          日志看着像「错开整点没生效」；
+       ② 每轮重掷，两个账号可能挤在同一分钟起跑，抢同一个容器的 CPU。
+       现在：每个账号按 CDP 端口（9222/9223/… 由 zy.py 按 MUID 固定分配）
+       落到自己的一条车道上，车道宽 CRON_LANE_MS，车道内再叠 20~50 秒抖动。
+       → 起跑永远 ≥20 秒（不会再准点），账号之间至少差一条车道，跨轮跨天不变。 */
+    const CRON_LANES = 3;                 // 车道数（账号更多时按端口取模）
+    const CRON_LANE_MS = 90 * 1000;       // 车道宽 90 秒
+    const CRON_JITTER_MIN = 20 * 1000;    // 车道内最早起跑
+    const CRON_JITTER_MAX = 50 * 1000;    // 车道内最晚起跑（3 车道最大 180+50=230 秒 < 300）
     const CRON_FIRST_DELAY = 5 * 1000;
     /* 「脚本没在跑」的判据：cron 每 30 分钟唤醒一次，真正开跑时写一次 heartbeatAt。
        两次开跑间隔超过这个阈值，说明中间至少漏了一整个周期 ——
@@ -12129,6 +12141,22 @@ const __scBgKeepAlive = (function() {
 
 
         ctxName() { return Utils.isBackground() ? "后台" : "页面"; },
+
+        /* 本账号的固定起跑车道（0 ~ CRON_LANES-1）。
+           端口 9222/9223/… 是 zy.py 按 MUID 分配的稳定序号，所以拿它当车道号：
+           同一个账号每轮都落在同一条车道上，两个账号不会挤在同一分钟起跑。
+           端口还没认领到（首轮/端口表不通）时，随机摇一条并记住 —— 之后不再变。 */
+        cronLane() {
+            let port = 0;
+            try { port = Number(GM_getValue("Config.cdpPort", 0)) || 0; } catch (_) {}
+            if (port >= 9222) return (port - 9222) % CRON_LANES;
+            let lane = Number(GM_getValue("Config.cronLane", -1));
+            if (!(lane >= 0 && lane < CRON_LANES)) {
+                lane = Utils.randomRange(0, CRON_LANES - 1);
+                try { GM_setValue("Config.cronLane", lane); } catch (_) {}
+            }
+            return lane;
+        },
 
         getClaim() {
             const c = GM_getValue("Config.cronClaim", null);
@@ -12416,11 +12444,16 @@ const __scBgKeepAlive = (function() {
                 return { ran: false, reason: "rest" };
             }
 
-            /* ⑦ 随机等 0~5 分钟再开跑：唤醒在整 30 分钟刻度上，
-               起跑错开后实际间隔落在 30~35 分钟，不像定时器那样准点。 */
-            const waitMs = Utils.randomRange(0, CRON_JITTER);
-            if (waitMs > 5000) {
-                Utils.log("⏳", `定时唤醒：${Math.round(waitMs / 1000)} 秒后开跑（错开整点）`);
+            /* ⑦ 错开起跑（v1.3.26）：唤醒落在整 30 分钟刻度上，这里把它推到「本账号的车道」里。
+               车道 = (CDP 端口 - 9222) % 3，车道内再随机 20~50 秒：
+                 · 最小值 20 秒，绝不会出现「准时准点开跑」看起来像没生效；
+                 · 同机两个账号相差至少一条车道（90 秒），不抢同一个容器的 CPU；
+                 · 上限 230 秒 < 300 秒，不会跨过下一个唤醒槽。
+               只影响起跑时刻，唤醒节拍仍是 30 分钟。 */
+            const lane = this.cronLane();
+            const waitMs = lane * CRON_LANE_MS + Utils.randomRange(CRON_JITTER_MIN, CRON_JITTER_MAX);
+            if (waitMs > 1000) {
+                Utils.log("⏳", `定时唤醒：错开 ${Math.round(waitMs / 1000)} 秒后开跑（车道 ${lane + 1}/${CRON_LANES}，错开整点）`);
                 await Utils.delay(waitMs);
                 if (!this.inWindow(Date.now())) {
                     this.clearClaim();
@@ -12697,7 +12730,8 @@ const __scBgKeepAlive = (function() {
             : `${Sched.fmtHM(wcfg.startMin)}~${Sched.fmtHM(wcfg.endMin)}，每天 ${Sched.fmtHM(wcfg.startMin)} 开始`}\n`;
         text += `当前状态：${Sched.inWindow(now) ? "✅ 在运行时段内" : "🌙 时段外，窗口内不会开新的一轮"}\n`;
         text += `唤醒节拍：每 ${CRON_WAKE_MS / 60000} 分钟一次（@crontab），一次唤醒跑一轮\n`;
-        text += `开跑偏移：唤醒后随机等 0~${Math.round(CRON_JITTER / 60000)} 分钟再开跑（错开整点）\n`;
+        text += `开跑偏移：唤醒后错开 ${CRON_JITTER_MIN / 1000}~${(CRON_LANES - 1) * CRON_LANE_MS / 1000 + CRON_JITTER_MAX / 1000} 秒再开跑`
+            + `（车道 = 账号端口序号，${CRON_LANES} 条车道各 ${CRON_LANE_MS / 1000} 秒，错开整点）\n`;
         text += `单轮预算：${ROUND_BUDGET_MS / 60000} 分钟满额（不压碎单轮；做不完的交给下一轮）\n`;
         text += `轮间休息：跑完掷 ${rsMin}~${rsMax} 个唤醒槽（${rsMin * CRON_WAKE_MS / 60000}~${rsMax * CRON_WAKE_MS / 60000} 分钟）再开下一轮，${sHour} 点后不再休息`
             + `${restNow > 0 ? `（当前还剩 ${restNow} 个槽，约 ${restNow * CRON_WAKE_MS / 60000} 分钟）` : ""}\n`;
