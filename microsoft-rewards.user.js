@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.22
+// @version      1.3.23
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -766,6 +766,12 @@ const __scBgKeepAlive = (function() {
            以前是 3 轮（等于最多认 2 小时浏览），既没必要也容易把分钟数刷超；
            daily_minutes_max 只有 75，补 1 轮封顶 60 分钟已经够等延迟记账。 */
         MAX_EXTRA_ROUNDS: 1,
+        /* 上报节奏加随机（v1.3.23）：真实浏览不可能精确到「每 5 分 00 秒一次」。
+           但随机只能往「更晚」抖 —— 往下抖就等于谎报还没过去的浏览时长，
+           那正是 v1.3.22 花力气封死的东西。所以区间取 [2%, 40%] 的窗口，
+           即 5 分钟窗口 → 实际间隔 5.1 ~ 7.0 分钟随机，每次重掷。 */
+        JITTER_MIN_RATIO: 0.02,
+        JITTER_MAX_RATIO: 0.40,
     };
 
     /* 面板可下发的任务开关（zy.py 的 BING_TASKS 环境变量 → 端口表 tasks 字段 → 这里）。
@@ -8473,6 +8479,9 @@ const __scBgKeepAlive = (function() {
                 date: today, count: 0, last: 0, complete: false, activated: false,
                 notified: false, extra: 0, total: 0, intervalMin: 5, offerid: "", type: "714", sync: 0,
                 giveUp: false, startAt: 0,
+                /* 本次上报间隔的随机上浮毫秒数（v1.3.23）。只往晚里抖，绝不为负，
+                   否则「已报分钟」会超过真实流逝时间。 */
+                jitterMs: 0,
                 /* 服务端最近一次回读到的进度（分钟）。汇总只认它和 complete，
                    不再拿本地的「已上报次数」冒充进度 —— 那是脚本内部计数，
                    跟页面上「分钟: 30/30」根本不是一回事。 */
@@ -8509,7 +8518,29 @@ const __scBgKeepAlive = (function() {
                    所以第 1 次上报也必须先真的过去一个计费窗口，
                    不能脚本一启动就立刻拍一次「已浏览 5 分钟」。 */
                 startAt,
+                /* 老状态没有 jitterMs：当作 0（严格按窗口走），不影响正确性 */
+                jitterMs: Math.max(0, Number(st.jitterMs) || 0),
             };
+        },
+
+        /* 掷一次「下一次上报的随机上浮」：窗口的 2% ~ 40%。
+           只往晚里抖，保证「声称的分钟数」永远不超过真实流逝时间。
+           ⚠ 常量缺失时不能算出 NaN —— NaN 会让时间门槛整体失效（变成永不拦截），
+           那比「不抖动」危险得多，所以这里对比例做数值兜底。 */
+        rollJitter(winMs) {
+            const w = Math.max(1, Number(winMs) || 5 * 60 * 1000);
+            const rMin = Number(EDGE.JITTER_MIN_RATIO) > 0 ? Number(EDGE.JITTER_MIN_RATIO) : 0.02;
+            const rMax = Number(EDGE.JITTER_MAX_RATIO) > 0 ? Number(EDGE.JITTER_MAX_RATIO) : 0.40;
+            const lo = Math.round(w * Math.min(rMin, rMax));
+            const hi = Math.round(w * Math.max(rMin, rMax));
+            const v = Utils.randomRange(Math.min(lo, hi), Math.max(lo, hi));
+            return Math.max(0, Number.isFinite(v) ? v : 0);
+        },
+
+        /* 本次允许的随机上浮上限（毫秒）；常量缺失/非法一律退回 40%，绝不返回 NaN */
+        jitterCap(winMs) {
+            const r = Number(EDGE.JITTER_MAX_RATIO) > 0 ? Number(EDGE.JITTER_MAX_RATIO) : 0.40;
+            return Math.max(0, Number(winMs) || 0) * r;
         },
 
         save(st) {
@@ -8600,13 +8631,18 @@ const __scBgKeepAlive = (function() {
                 return { done: true, count: st.count || totalOf(), total: totalOf(), waitMs: 30 * 60 * 1000 };
             }
             /* 第 N 次上报必须等「锚点 + N 个窗口」过去。旧条件 count > 0 &&
-               让每天第一次直接失效，启动就拍上第 1 个 5 分钟。 */
+               让每天第一次直接失效，启动就拍上第 1 个 5 分钟。
+               v1.3.23：窗口上再加本次的随机上浮 st.jitterMs（只往晚里抖）。 */
             {
                 const winMs = Math.max(1, st.intervalMin) * 60 * 1000;
+                const jit = Math.min(this.jitterCap(winMs), Math.max(0, Number(st.jitterMs) || 0));
                 const anchor = st.startAt || st.last;
                 if (anchor && st.count < totalOf()) {
-                    const byAnchor = anchor + (st.count + 1) * winMs;
-                    const byLast = st.last ? st.last + winMs : 0;
+                    /* 第 1 档还没有 last（byLast=0），抖动只能并入锚点这条，
+                       否则第一次永远是精确 5:00 —— 一天里唯一固定到秒的一次。 */
+                    const firstBoost = st.count === 0 ? jit : 0;
+                    const byAnchor = anchor + (st.count + 1) * winMs + firstBoost;
+                    const byLast = st.last ? st.last + winMs + jit : 0;
                     const dueAt = Math.max(byAnchor, byLast);
                     if (Date.now() < dueAt - 5000) {
                         return {
@@ -8617,14 +8653,19 @@ const __scBgKeepAlive = (function() {
                 }
             }
             /* 已有真实窗口才落锚点；窗口未知就先等 profile，免得按默认 5 分钟早报。
-               count 已满但服务端没确认 = 等复核，不是重新开始。 */
+               count 已满但服务端没确认 = 等复核，不是重新开始。
+               v1.3.23：这两条落锚点的分支都必须掷随机，否则「total 已知」的那条
+               （重启后 / 跨轮最常见）会一直是精确 5:00。 */
             if (!st.startAt && st.total > 0 && st.count < st.total) {
                 st.startAt = Date.now();
+                st.jitterMs = this.rollJitter(Math.max(1, st.intervalMin) * 60 * 1000);
                 this.save(st);
                 const win = Math.max(1, st.intervalMin);
+                const first = (win * 60000 + st.jitterMs) / 60000;
                 Utils.log("🌐", `Edge 浏览连签：开始累计，每 ${win} 分钟上报一次（最多 ${st.total} 次，`
-                    + `服务端累计满 ${EDGE.TARGET_MINUTES} 分钟即完成；第 1 次约 ${win} 分钟后）`);
-                return { done: false, count: 0, total: st.total, waitMs: win * 60 * 1000 };
+                    + `服务端累计满 ${EDGE.TARGET_MINUTES} 分钟即完成；`
+                    + `第 1 次约 ${first.toFixed(1)} 分钟后，间隔随机）`);
+                return { done: false, count: 0, total: st.total, waitMs: win * 60000 + st.jitterMs };
             }
             if (!RewardsAuto.state.token) {
                 const ok = await API.renewToken();
@@ -8679,8 +8720,8 @@ const __scBgKeepAlive = (function() {
             if (st.complete) {
                 Utils.log("🟡", "Edge 浏览连签：本地标记已完成但服务端未确认，重新累计");
                 st.complete = false; st.count = 0; st.last = 0; st.extra = 0; st.notified = false;
-                /* 重来一轮 = 重新计时，第 1 次上报照样要等满一个窗口 */
-                st.startAt = 0;
+                /* 重来一轮 = 重新计时，第 1 次上报照样要等满一个窗口（随机值也重掷） */
+                st.startAt = 0; st.jitterMs = 0;
                 this.save(st);
             }
             /* 走到这儿说明服务端还没做完，且（按已知窗口）已经到点。
@@ -8688,20 +8729,28 @@ const __scBgKeepAlive = (function() {
                intervalMin 再判一次，避免按小窗口提前上报。 */
             if (!st.startAt) {
                 st.startAt = Date.now();
+                const winMs0 = Math.max(1, st.intervalMin) * 60 * 1000;
+                /* 第 1 次也带随机：先掷出这一档的上浮，后面门槛按它算 */
+                st.jitterMs = this.rollJitter(winMs0);
                 this.save(st);
                 const win = Math.max(1, st.intervalMin);
+                const jitMin = Math.round(st.jitterMs / 6000) / 10;
                 Utils.log("🌐", `Edge 浏览连签：开始累计，每 ${win} 分钟上报一次（最多 ${total} 次，`
-                    + `服务端累计满 ${EDGE.TARGET_MINUTES} 分钟即完成；第 1 次约 ${win} 分钟后）`);
-                return { done: false, count: 0, total, waitMs: win * 60 * 1000 };
+                    + `服务端累计满 ${EDGE.TARGET_MINUTES} 分钟即完成；`
+                    + `第 1 次约 ${(win + jitMin).toFixed(1)} 分钟后，间隔 5~7 分钟随机）`);
+                return { done: false, count: 0, total, waitMs: winMs0 + st.jitterMs };
             }
-            /* 节流（v1.3.22）：两条都必须满足才允许上报 ——
+            /* 节流（v1.3.22 起，v1.3.23 加随机）：两条都必须满足才允许上报 ——
                ① 距「开始累计」锚点至少 (count+1) 个窗口：不许提前预支没过去的时间；
-               ② 距上一次上报至少 1 个窗口：不许连发。
-               于是「30 分钟」就是真的 30 分钟：5 分钟一档、6 档，多快的任务都不会一次报两次。 */
+               ② 距上一次上报至少「1 个窗口 + 本次随机上浮」：不许连发。
+               随机只往晚里抖（+2%~40%），所以「30 分钟」只会变成 30~42 分钟，
+               永远不会变成「6 分钟报两次」那种虚报。 */
             {
                 const winMs = Math.max(1, st.intervalMin) * 60 * 1000;
-                const byAnchor = st.startAt + (st.count + 1) * winMs;
-                const byLast = st.last ? st.last + winMs : 0;
+                const jit = Math.min(this.jitterCap(winMs), Math.max(0, Number(st.jitterMs) || 0));
+                const firstBoost = st.count === 0 ? jit : 0;
+                const byAnchor = st.startAt + (st.count + 1) * winMs + firstBoost;
+                const byLast = st.last ? st.last + winMs + jit : 0;
                 const dueAt = Math.max(byAnchor, byLast);
                 if (st.count < total && Date.now() < dueAt) {
                     return { done: false, count: st.count, total, waitMs: dueAt - Date.now() };
@@ -8728,11 +8777,17 @@ const __scBgKeepAlive = (function() {
                 st.last = 0;
                 /* 整轮重来 = 重新计时：锚点必须换成「现在」，
                    否则 state() 会拿旧的 last 反推出一个过去的锚点，
-                   下一轮就以为窗口早就过了，于是立刻上报。 */
+                   下一轮就以为窗口早就过了，于是立刻上报。
+                   随机上浮也重掷，别把上一轮的值带过来。 */
                 st.startAt = Date.now();
+                st.jitterMs = this.rollJitter(Math.max(1, st.intervalMin) * 60 * 1000);
                 this.save(st);
-                Utils.log("🟡", `Edge 浏览连签：服务端未确认完成，第 ${st.extra}/${EDGE.MAX_EXTRA_ROUNDS} 轮重新累计`);
-                return { done: false, count: 0, total, waitMs: 0 };
+                Utils.log("🟡", `Edge 浏览连签：服务端未确认完成，第 ${st.extra}/${EDGE.MAX_EXTRA_ROUNDS} 轮重新累计`
+                    + `（第 1 次约 ${((Math.max(1, st.intervalMin) * 60000 + st.jitterMs) / 60000).toFixed(1)} 分钟后）`);
+                return {
+                    done: false, count: 0, total,
+                    waitMs: Math.max(1, st.intervalMin) * 60 * 1000 + st.jitterMs
+                };
             }
 
             /* 一次上报 = 一个计费窗口（report_per_minutes，通常是 5 分钟）。
@@ -8754,12 +8809,18 @@ const __scBgKeepAlive = (function() {
             st.last = now;
             st.sync = now;
             if (!dup) st.count = Math.min(st.count + 1, total);
+            /* 每报一次重掷下一档的随机上浮：5 分钟窗口 → 5.1~7.0 分钟 */
+            st.jitterMs = this.rollJitter(Math.max(1, st.intervalMin) * 60 * 1000);
             this.save(st);
             const minsNow = Math.min(EDGE.TARGET_MINUTES, st.count * Math.max(1, st.intervalMin));
-            const gapMin = prevLast ? Math.round((now - prevLast) / 60000) : 0;
+            const gapMs = prevLast ? (now - prevLast) : 0;
+            const gapTxt = gapMs
+                ? `距上次 ${Math.floor(gapMs / 60000)} 分 ${Math.round((gapMs % 60000) / 1000)} 秒，`
+                : "";
+            const nextTxt = (Math.max(1, st.intervalMin) * 60 * 1000 + st.jitterMs) / 60000;
             Utils.log(dup ? "🟡" : "🟢",
                 `Edge 浏览连签：第 ${st.count}/${total} 次上报${dup ? "（被判重，未记账）" : "已记账"}`
-                + `（${gapMin ? `距上次 ${gapMin} 分钟，` : ""}累计约 ${minsNow}/${EDGE.TARGET_MINUTES} 分钟）`);
+                + `（${gapTxt}累计约 ${minsNow}/${EDGE.TARGET_MINUTES} 分钟；下次约 ${nextTxt.toFixed(1)} 分钟后）`);
 
             await Utils.delay(Utils.randomRange(2000, 4000));
             const after = await API.getEdgeProfile(region);
@@ -8779,10 +8840,14 @@ const __scBgKeepAlive = (function() {
                现在只认两件事：服务端 complete；以及「报满 total 次仍未完成」时交给上面的
                重试轮（MAX_EXTRA_ROUNDS）再去攒一遍。这里不再提前判死。 */
             this.save(st);
-            return {
-                done: false, count: st.count, total,
-                waitMs: dup ? Math.max(60 * 1000, st.intervalMin * 60 * 1000) : st.intervalMin * 60 * 1000
-            };
+            {
+                const winMs = Math.max(1, st.intervalMin) * 60 * 1000;
+                const jit = Math.max(0, Number(st.jitterMs) || 0);
+                return {
+                    done: false, count: st.count, total,
+                    waitMs: dup ? Math.max(60 * 1000, winMs + jit) : winMs + jit
+                };
+            }
         },
 
         /* 只读刷新一次 profile，不上报不激活。EdgePacer 有节流，
