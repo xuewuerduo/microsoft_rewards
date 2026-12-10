@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.38   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.39   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.38"
+__version__ = "1.2.39"
 
 import os
 import re
@@ -3640,6 +3640,26 @@ def _deploy_align_script(name: str, port: int, user_dir: str):
 # 那轮上下文掐掉重建（12-10 15:12 现场：部署完成 + 校准后补踢，相隔 20 秒）。
 _KICK_TS = {}   # name -> 上次成功触发时刻
 KICK_MIN_GAP = float(os.getenv("SC_KICK_MIN_GAP", "90") or 90)
+# 被「立即运行」叫醒后，多久之内不允许校准去连它（秒）。
+# 踢完立刻校准 = 两次 CDP 会话撞在同一个扩展页上，会把刚启动的那一轮打断。
+CALIB_AFTER_KICK_SEC = float(os.getenv("SC_CALIB_AFTER_KICK", "25") or 25)
+
+
+def _calib_wait_sec(name: str, now: float = None) -> float:
+    """这个账号还要等多少秒才能开始校准（0 = 立刻可以）。
+
+    校准的第一件事是 resolve_ext_id，要连扩展页面；刚被 runScript 叫醒的账号
+    正在建后台上下文，两边撞在同一个 target 上会把它打断（12-10 dehongliu 零日志）。
+    """
+    now = time.time() if now is None else now
+    with _NORUN_LOCK:
+        kicked_at = _KICK_TS.get(name, 0.0)
+    if not kicked_at:
+        return 0.0
+    gap = now - kicked_at
+    if gap < 0:      # 时钟回拨：当成刚到，不要返回一个巨大值把校准卡死
+        return CALIB_AFTER_KICK_SEC
+    return CALIB_AFTER_KICK_SEC - gap if gap < CALIB_AFTER_KICK_SEC else 0.0
 
 
 def _kick_script(name: str, port: int, why: str = "") -> bool:
@@ -3982,6 +4002,16 @@ def _calibrate_one(name: str, port: int, user_dir: str, only_ext: bool = False):
     sd = _load_sc_deploy()
     if not sd:
         return
+    # 刚被「立即运行」叫醒的账号，先让它把后台上下文建起来（v1.2.39）。
+    # 现场（12-10 15:12）：dehongliu 15:12:25.880 被踢，0.23 秒后校准就上来，
+    # 第一次 CDP 调用 resolve_ext_id 直连同一个扩展页 —— 之后 30 多分钟一条脚本日志都没有。
+    # 同一批里 long 的踢与校准隔了 19 秒，一切正常。两次「零日志」都是**最后部署完的那个账号**，
+    # 也就是唯一会撞上校准的账号，所以这里按「踢后至少等 N 秒」把两者错开。
+    wait = _calib_wait_sec(name)
+    if wait > 0:
+        logger.info(f"   · 账号 {name} 刚被叫醒，先等 {int(wait)} 秒再校准"
+                    f"（避免打断它建上下文；SC_CALIB_AFTER_KICK 可调）")
+        time.sleep(wait)
     eid = None
     try:
         eid = sd.resolve_ext_id(port, ext_dir=_local_ext_dir(user_dir),
