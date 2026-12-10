@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.37   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.38   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.37"
+__version__ = "1.2.38"
 
 import os
 import re
@@ -3636,6 +3636,12 @@ def _deploy_align_script(name: str, port: int, user_dir: str):
         logger.warning(f"  ⚠️ 账号 {name} 部署后脚本版本对齐异常（不影响任务继续）: {e}")
 
 
+# 同一账号两次「立即运行」之间的最小间隔（秒）。一个唤醒槽内踢两脚等于把刚起来的
+# 那轮上下文掐掉重建（12-10 15:12 现场：部署完成 + 校准后补踢，相隔 20 秒）。
+_KICK_TS = {}   # name -> 上次成功触发时刻
+KICK_MIN_GAP = float(os.getenv("SC_KICK_MIN_GAP", "90") or 90)
+
+
 def _kick_script(name: str, port: int, why: str = "") -> bool:
     """让脚本猫立刻执行一次这个账号的签到脚本（= 脚本猫菜单「🚀 立即运行」同一通道）。
 
@@ -3647,6 +3653,13 @@ def _kick_script(name: str, port: int, why: str = "") -> bool:
     logger 表里唯一的脚本名日志是脚本猫自己的 install success / silent update script。
     reload 扩展（止损 attempt=2）也救不回来，因为它只是重建后台上下文，并不发起执行。
 
+    v1.2.38：同一账号 KICK_MIN_GAP 秒内只踢一脚。
+    现场（12-10 15:11 重启）：15:12:07「部署完成」踢一次，15:12:27「校准后补踢」又踢一次。
+    补踢处的注释本意是「已经有日志的账号不重复踢」，但日志采集有轮询延迟，
+    20 秒内还读不到足迹，于是又踢。第二脚重建了脚本猫后台上下文 → 把刚打出
+    「💤 轮间休息」的那一轮掐掉，还顺带把休息槽判定重算了一遍（脚本侧 1.3.28 才治住这点）。
+    踢两脚本身无害，但每脚都重建上下文，代价是白丢一个休息槽 + 晚开一分钟。
+
     失败只记日志、返回 False，绝不影响主任务。
     """
     if not SC_KICK or not port:
@@ -3655,6 +3668,13 @@ def _kick_script(name: str, port: int, why: str = "") -> bool:
     if not sd or not hasattr(sd, "run_script"):
         return False
     tail = f"（{why}）" if why else ""
+    now = time.time()
+    with _NORUN_LOCK:
+        last = _KICK_TS.get(name, 0.0)
+    if last and (now - last) < KICK_MIN_GAP:
+        logger.info(f"  👟 账号 {name} {int(now - last)} 秒前刚触发过，本次不重复触发{tail}"
+                    f"（KICK_MIN_GAP={int(KICK_MIN_GAP)}s，SC_KICK_MIN_GAP 可调）")
+        return True
     try:
         ok = sd.run_script(port, name_hint=SC_SCRIPT_NAME, retries=1,
                            log=lambda m: logger.info("    " + str(m).strip()))
@@ -3662,6 +3682,8 @@ def _kick_script(name: str, port: int, why: str = "") -> bool:
         logger.warning(f"  ⚠️ 账号 {name} 主动触发脚本异常{tail}（不影响任务继续）: {e}")
         return False
     if ok:
+        with _NORUN_LOCK:
+            _KICK_TS[name] = now
         logger.info(f"  👟 账号 {name} 已主动触发脚本运行{tail}")
     else:
         logger.warning(f"  ⚠️ 账号 {name} 主动触发脚本失败{tail}，仍按 @crontab 定时唤醒等"

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.27
+// @version      1.3.28
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -9286,14 +9286,34 @@ const __scBgKeepAlive = (function() {
 
         restLeft() { return Math.max(0, Math.round(Number(GM_getValue("Config.restSlots", 0)) || 0)); },
 
-        /* 这一轮到底跑不跑：{skip, rest, why}，rest = 跳过之后还剩几个空槽。
+        /* 唤醒槽宽度，必须与 CRON_WAKE_MS 一致（那边是 const，写在后面，这里不引用它）。
+           只用来判断「两次判定是不是落在同一个唤醒槽里」。 */
+        SLOT_MS: 30 * 60 * 1000,
+
+        /* 本槽已被判定为「休息」的槽号（v1.3.28）。
+           背景：一个唤醒槽内可能发生多次判定 —— zy.py 部署完踢一次、校准后又补踢一次，
+           浏览器重启、会话重置也会重建上下文。旧逻辑「跳过就 setRest(left-1)」是**写操作**，
+           同槽第二次判定读到的已经是扣过的值（剩 0）→ 直接放行，休息被白吃。
+           15:12:07 判「跳过（剩 1）→ 现剩 0」，15:12:27 重建后再判就是「休息结束，开跑」，正是这个。 */
+        restSkipSlot() { return Number(GM_getValue("Config.restSkipSlot", 0)) || 0; },
+
+        setRestSkipSlot(slot) { GM_setValue("Config.restSkipSlot", Math.max(0, Math.round(Number(slot) || 0))); },
+
+        /* 这一轮到底跑不跑：{skip, rest, slot, spend, why}。
+           rest = 跳过之后还剩几个空槽；spend = 本次是否真的要扣一个（同槽重复判定不扣）。
            一律开跑的情形：收尾时段（默认 18 点后）、今天的第一次真正运行。 */
         decide(now = Date.now()) {
-            if (this.isTail(now)) return { skip: false, rest: 0, why: "收尾时段不休息" };
-            if (!this.workedToday()) return { skip: false, rest: 0, why: "今天第一轮不休息" };
+            const slot = Math.floor(now / this.SLOT_MS);
+            if (this.isTail(now)) return { skip: false, rest: 0, slot, spend: false, why: "收尾时段不休息" };
+            if (!this.workedToday()) return { skip: false, rest: 0, slot, spend: false, why: "今天第一轮不休息" };
+            /* 同一个槽里被判过「休息」：不管上下文重建几次，这一槽都照样休息，
+               不再重复扣（旧逻辑就是在这里把休息槽吃光的）。 */
+            if (this.restSkipSlot() === slot) {
+                return { skip: true, rest: this.restLeft(), slot, spend: false, why: "本槽已判定休息（同槽重建，不重复扣）" };
+            }
             const left = this.restLeft();
-            if (left > 0) return { skip: true, rest: left - 1, why: "休息槽未用完" };
-            return { skip: false, rest: 0, why: "休息结束，开跑" };
+            if (left > 0) return { skip: true, rest: left - 1, slot, spend: true, why: "休息槽未用完" };
+            return { skip: false, rest: 0, slot, spend: false, why: "休息结束，开跑" };
         }
     };
 
@@ -12449,6 +12469,9 @@ const __scBgKeepAlive = (function() {
                 + ` · 收尾时段 ${RoundPlan.isTail(now) ? "是" : "否"}`);
             if (sd.skip) {
                 RoundPlan.setRest(sd.rest);
+                /* 记下「本槽已判定休息」（v1.3.28）：同一唤醒槽里上下文再重建，也不会
+                   因为 restSlots 已被扣到 0 就误放行。 */
+                RoundPlan.setRestSkipSlot(sd.slot);
                 GM_setValue("Config.cronLastRun", now);
                 this.state("idle");
                 /* rest 是「本次槽用完之后还剩几个」（v1.3.5 改文案）。
