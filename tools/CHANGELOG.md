@@ -15,6 +15,71 @@
 
 ---
 
+## v1.3.30 · 2026-12-10（脚本本体：修「读不到服务端分钟真值」的静默失败）
+
+> `microsoft-rewards.user.js` 1.3.29 → **1.3.30**。zy.py 不动（仍是 1.2.39）。
+
+### 一、现象
+
+汇总里的分钟数**永远带「（估）」**：从 1.3.25 上线到 1.3.29，容器里一次都没读到过服务端真值，
+而日志里连一条失败记录都没有 —— 只能从「（估）」这个后缀倒推 `readServerMinutes()` 没成功。
+
+### 二、根因（本机实测）
+
+`rewards.bing.com/earn?section=streaks` 是**登录后才有**的页面。未登录访问会
+**302 到 `login.live.com/oauth20_authorize.srf?client_id=9c941f7c…`**（本机用全新 profile 实测确认）。
+而 `Utils.xhr()` 对 301/302 的处理是把 **Location 当结果 resolve 回来**：
+
+```js
+} else if ([301, 302, 307, 308].includes(res.status)) {
+    const match = res.responseHeaders?.match(/Location:\s*(.*?)\s*\r?\n/i);
+    finish(resolve, match ? match[1] : false);   // ← 返回的是一串 URL，不是页面
+}
+```
+
+于是 `readServerMinutes()` 拿到 `https://login.live.com/…`：`if (!html)` 不成立（字符串是真值），
+正则不命中，`return null` —— 和「页面里真的没有这个字段」完全无法区分，所以静默了整整 6 版。
+
+触发条件：`Utils.xhr` 在没显式给 `cookie` 时会自动补一份**手拼的** cookie 头（`_ckReady()`），
+而那份只有部分 cookie，**显式设置会整体覆盖浏览器真实登录态** → 服务端 302 要求重放登录。
+`activateEdgeBrowsing()` 更惨：它把那串 URL 当成页面 → 找不到 `edge_flight` → 结论 `absent`
+→ 当天 `giveUp` 跳过。
+
+### 三、改了什么
+
+- `readServerMinutes()` 改成**两种取法**：先用 `cookie: false`（交给 GM_xhr 用浏览器自己的
+  cookie jar，完整登录态），失败再退回手拼 cookie；`timeout` 显式 20 秒。
+- **认出重定向**：返回值以 `http` 开头 ⇒ 记「被重定向（URL）」，不再当页面。
+- **失败可见**：新增 `_minutesDiag()`，按天记录原因（重定向 / 空响应 / 请求失败 /
+  有标签无数值 / 像未登录页），同一天同一原因只打一条，原因变了再补一条；
+  读到则打一条 `📄 Edge 连签：连签页面读到服务端分钟 N/M`（每天一条）。
+- **解析与键序解耦**：新增 `parseMinutes()`，以 `activitiesLabel: Minutes_ProgressLabel`
+  为锚，回到它所在的 streak 段落里取 `activitiesCompleted` / `activitiesTotal`。
+  老正则把三个键写成固定顺序（completed→label→total），服务端一换键序就静默失效。
+  页内有 4 条连签（搜索 / 每日活动 / Edge 分钟 / App 签到 = 1/1、3/3、30/30、1/1），
+  必须挑 Minutes 那条；i18n 词条里的同名标签（`分钟: {complete}/{total}`）会被段落锚点排除。
+- `activateEdgeBrowsing()` 同样改成「真实 cookie 优先 + 排除重定向」，不再把 Location 当页面。
+
+### 四、验证
+
+- `/tmp/edge_page_1330_test.js` **24/24**：用本机 12-10 抓下来的真实连签页（360KB）当 fixture，
+  覆盖 30/30 解析、4 条连签选对、转义反斜杠引号、键序倒置、cur>max 夹取、文本兜底，
+  以及 readServerMinutes 的五种结局（真实 cookie 一次成 / 双 302 / 403 回落 / 空响应 / 登录页）。
+- 回归全绿：1.3.29 估算 19、1.3.28 休息槽 20、1.3.27 预掷 12、1.3.26 车道 10、
+  1.3.25 分钟真值 6、1.3.24 通知去重 6、zy 1.2.39 校准 14、zy 1.2.38 踢 10 —— 合计 **121 项**。
+- 本机另做两组对照（12-10 16:20）：已登录 profile 抓同一页 → 原始 HTML / 渲染 DOM 里
+  都有 `{"streak":{"activitiesCompleted":30,…"Minutes_ProgressLabel"…}}`；
+  全新未登录 profile → 落地 `login.live.com/oauth20_authorize.srf`，页面里没有该字段。
+
+### 五、下次看日志该看哪一行
+
+```
+📄 Edge 连签：连签页面读到服务端分钟 25/30（此后汇总按真值显示）      ← 修好了
+🟡 Edge 连签：读不到服务端分钟数，继续用估算 —— 真实cookie: 被重定向（https://login.live.com/…）  ← 还没修好，但原因清楚了
+```
+
+---
+
 ## v1.3.29 · 2026-12-10（脚本本体：Edge 上报后当场刷新估算分钟）
  
 > `microsoft-rewards.user.js` 1.3.28 → **1.3.29**。zy.py 不动（仍是 1.2.39）。

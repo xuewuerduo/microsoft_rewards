@@ -9,7 +9,7 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.29** | 第 4 行 `// @version` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.30** | 第 4 行 `// @version` |
 | 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.39 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
@@ -672,6 +672,14 @@ Edge 客户端每次搜索都会自动往 Bing URL 上注入的 partner code（�
   的汇总会显示上一档的 0/30。现在 `refreshEstimate()` 在 count 变化的三处就地折算；
   同时给真值记 `serverAt`，上报后那次 profile 回读（DAPI 没有分钟字段）不会再把
   15 分钟内刚读到的真值盖成估算。
+- **真值读取不再静默失败**（v1.3.30）：连签页是「登录后才有」的页面，未登录会 **302 到
+  login.live.com**，而 `Utils.xhr` 对 301/302 是把 Location 当结果返回的 —— 于是拿到一串
+  URL、正则不命中、返回 null，和「页面里没这个字段」看起来一模一样（容器里因此从没读到过
+  真值，只能靠汇总里的「（估）」倒推）。现在先按**浏览器真实 cookie** 取（不手工塞 cookie
+  头：手拼的那份只有部分 cookie，会把登录态整体覆盖掉），失败再退回手拼 cookie；
+  认出「被重定向 / 像未登录页 / 有标签无数值」后**每天记一条**原因，读到则记一条
+  `📄 读到服务端分钟 25/30`。解析改成「以标签为锚、回到所在 `streak` 段落取两个数」，
+  键序怎么排都不影响。
 
 本机想复现/验证：`python tools/edge_minutes_test.py --report --count 6 --interval 300`
 （用已登录 profile 的副本起独立浏览器，一次 `amount=1` 看面板是否 +5 分钟），

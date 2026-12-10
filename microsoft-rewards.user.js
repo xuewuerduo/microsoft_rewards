@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.29
+// @version      1.3.30
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -4124,20 +4124,28 @@ const __scBgKeepAlive = (function() {
         async activateEdgeBrowsing() {
             const earnUrl = "https://rewards.bing.com/earn";
             try {
-                let html = "";
-                try {
-                    html = await Utils.xhr({
-                        url: `${earnUrl}?section=streaks`,
-                        headers: { "user-agent": RewardsAuto.ua.pc, "referer": earnUrl }
-                    });
-                } catch (_) { }
+                /* v1.3.30：301/302 时 Utils.xhr 会把 Location 当结果返回（一串 URL）。
+                   以前那串 URL 被当成「页面」：不含 edge_flight → 结论变成 absent →
+                   giveUp 今日跳过。而真正原因是 cookie 不完整、请求被踢去登录页。
+                   这里先用浏览器真实 cookie 取，失败再退回手拼 cookie，并明确排除重定向。 */
+                const getPage = async (url) => {
+                    for (const opt of [{ cookie: false }, {}]) {
+                        try {
+                            const h = await Utils.xhr({
+                                url,
+                                headers: { "user-agent": RewardsAuto.ua.pc, "referer": earnUrl },
+                                timeout: 20000,
+                                ...opt
+                            });
+                            if (h && !/^\s*https?:\/\//i.test(String(h))) return String(h);
+                        } catch (_) { }
+                    }
+                    return "";
+                };
+                let html = await getPage(`${earnUrl}?section=streaks`);
                 if (!html || !String(html).includes("edge_flight")) {
-                    try {
-                        html = await Utils.xhr({
-                            url: earnUrl,
-                            headers: { "user-agent": RewardsAuto.ua.pc, "referer": earnUrl }
-                        });
-                    } catch (_) { }
+                    const again = await getPage(earnUrl);
+                    if (again) html = again;
                 }
                 if (!html) return "failed";
                 const clean = String(html).replace(/\\"/g, '"');
@@ -8573,23 +8581,110 @@ const __scBgKeepAlive = (function() {
            所以以前只能拿 count×5 折算 —— 于是出现「⏳ 30/30 分钟」却 complete=false 的
            自相矛盾（12-10 dehongliu：报了 6 档、折算是 30/30、服务端就是不结算）。
            这里把真值抠出来，日志和汇总才有意义：到底差几分钟一眼可见。
-           读不到就返回 null，调用方继续用折算值（不会更糟）。 */
+           读不到就返回 null，调用方继续用折算值（不会更糟）。
+
+           ⚠ v1.3.30：这条链以前是「静默失败」—— 容器里从没读到过真值，日志里却
+           一句都没有（只能从汇总常年带「（估）」倒推）。本机实测（12-10）：
+           未登录访问 rewards.bing.com/earn?section=streaks 会 **302 到 login.live.com**，
+           而 Utils.xhr 对 301/302 是把 Location 当结果 resolve 回来的 ——
+           于是拿到一串 URL、正则不命中、返回 null，看起来和「页面里没有这个字段」一模一样。
+           现在：① 先用浏览器真实 cookie（不手工塞 cookie 头；手拼的那份只有部分 cookie，
+                    会整体覆盖真实登录态，服务端正是因此 302）；
+                 ② 认出「重定向 / 登录页 / 有标签无数值」，每天记一条原因，不再静默；
+                 ③ 解析不再要求三个键固定顺序（见 parseMinutes）。 */
         async readServerMinutes() {
-            try {
-                const html = await Utils.xhr({
-                    url: "https://rewards.bing.com/earn?section=streaks",
-                    headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/earn" }
-                });
-                if (!html) return null;
-                const clean = String(html).replace(/\\"/g, '"');
-                const m = clean.match(/"activitiesCompleted":(\d+),"activitiesLabel":"Minutes_ProgressLabel","activitiesTotal":(\d+)/);
-                if (m) return { cur: Number(m[1]), max: Number(m[2]) };
-                const m2 = clean.match(/(?:分钟|Minutes)\s*[:：]\s*(\d+)\s*\/\s*(\d+)/);
-                if (m2) return { cur: Number(m2[1]), max: Number(m2[2]) };
-                return null;
-            } catch (_) {
-                return null;
+            const url = "https://rewards.bing.com/earn?section=streaks";
+            const tries = [
+                /* cookie:false = 别手工拼 cookie，交给 GM_xhr 用浏览器自己的 jar（完整登录态） */
+                { tag: "真实cookie", opt: { cookie: false } },
+                { tag: "手拼cookie", opt: {} },
+            ];
+            const why = [];
+            for (const t of tries) {
+                let html = "";
+                try {
+                    html = await Utils.xhr({
+                        url,
+                        headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/earn" },
+                        timeout: 20000,
+                        ...t.opt
+                    });
+                } catch (e) {
+                    why.push(`${t.tag}: 请求失败（${String((e && e.message) || e).slice(0, 60)}）`);
+                    continue;
+                }
+                if (!html) { why.push(`${t.tag}: 空响应`); continue; }
+                const s = String(html);
+                /* 301/302 被 xhr 当成「结果」返回，值就是 Location —— 那不是页面 */
+                if (/^\s*https?:\/\//i.test(s)) {
+                    why.push(`${t.tag}: 被重定向（${s.slice(0, 90)}）`);
+                    continue;
+                }
+                const got = this.parseMinutes(s);
+                if (got) {
+                    this._minutesDiag(true, "", got);
+                    return got;
+                }
+                const plain = s.replace(/\\"/g, '"');
+                why.push(`${t.tag}: 页面里没有分钟数据（${s.length} 字符`
+                    + (/Minutes_ProgressLabel/.test(plain) ? "，有标签无数值" : "")
+                    + (/(login\.live\.com|Sign in|登录)/.test(plain) ? "，像未登录页" : "")
+                    + "）");
             }
+            this._minutesDiag(false, why.join("；"));
+            return null;
+        },
+
+        /* 从连签页 HTML 里抠「分钟: x/y」。
+           页内同时有多条连签（搜索 / 每日活动 / Edge 分钟 / App 签到），
+           **必须挑 Minutes_ProgressLabel 那一条**。1.3.25 的正则把三个键写成固定顺序
+           （completed → label → total），服务端一换键序就静默失效；
+           这里改成「以标签为锚，回到它所在的 `{"streak":{` 段落里取两个数」，
+           键序怎么排都不影响。 */
+        parseMinutes(html) {
+            const clean = String(html).replace(/\\"/g, '"');
+            const re = /"activitiesLabel":"Minutes_ProgressLabel"/g;
+            let m;
+            while ((m = re.exec(clean))) {
+                const open = clean.lastIndexOf('{"streak":{', m.index);
+                if (open < 0 || m.index - open > 1200) continue;   /* 只是 i18n 词条，不是数据 */
+                const seg = clean.slice(open, open + 1200);
+                const c = seg.match(/"activitiesCompleted":(\d+)/);
+                const t = seg.match(/"activitiesTotal":(\d+)/);
+                if (!c || !t) continue;
+                const cur = Number(c[1]);
+                const max = Number(t[1]);
+                if (Number.isFinite(cur) && Number.isFinite(max) && max > 0
+                    && cur >= 0 && cur <= 24 * 60) {
+                    return { cur: Math.min(cur, max), max };
+                }
+            }
+            /* 兜底：SSR 里已经把「分钟: 25/30」当文本渲染出来了 */
+            const m2 = clean.match(/(?:分钟|Minutes)\s*[:：]\s*(\d+)\s*\/\s*(\d+)/);
+            if (m2) {
+                const cur = Number(m2[1]);
+                const max = Number(m2[2]);
+                if (max > 0 && cur >= 0 && cur <= 24 * 60) return { cur: Math.min(cur, max), max };
+            }
+            return null;
+        },
+
+        /* 真值读取的诊断：一天一条，原因变了再补一条。
+           以前这条链全程静默，导致「容器里从来没读到过真值」只能靠汇总里的「（估）」倒推。 */
+        _minutesDiag(ok, why, got) {
+            const today = Utils.getTodayNum();
+            let prev = null;
+            try { prev = GM_getValue("Config.edgePageDiag", null); } catch (_) { prev = null; }
+            const sameDay = !!(prev && Number(prev.date) === today);
+            if (ok) {
+                if (sameDay && prev.ok) return;      /* 今天已确认读得到，别刷屏 */
+                try { GM_setValue("Config.edgePageDiag", { date: today, ok: true, why: "" }); } catch (_) {}
+                Utils.log("📄", `Edge 连签：连签页面读到服务端分钟 ${got.cur}/${got.max}（此后汇总按真值显示）`);
+                return;
+            }
+            if (sameDay && !prev.ok && prev.why === why) return;
+            try { GM_setValue("Config.edgePageDiag", { date: today, ok: false, why }); } catch (_) {}
+            Utils.log("🟡", `Edge 连签：读不到服务端分钟数，继续用估算 —— ${why}`);
         },
 
         /* 把服务端 promo 的「是否完成 / 已浏览分钟」抄进本地，汇总只认它。
