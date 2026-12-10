@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.21
+// @version      1.3.22
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -358,6 +358,8 @@ const __scBgKeepAlive = (function() {
          攒满 30 分钟 complete 才翻 true。
        所以「每次 5 分钟」就是 amount:1、一天 6 次；v1.3.19 / 1.3.20 用的是
        amount=intervalMin(5)，等于一次冒充 25 分钟浏览，v1.3.21 已改回 amount:1。
+       v1.3.22 又把节奏焊死：只有距锚点满 (次数+1)×5 分钟、且距上次上报满 5 分钟才允许报，
+       并且取消「搜索收尾顺手报一次」的第二触发点 —— 30 分钟就必须真的跑满 30 分钟。
        真正让这个任务长期 0/30 的不是 amount，而是脚本自己：它把 DAPI 的 progress
        （积分口径，恒 0）当分钟进度，一次上报没涨就判「活动不认账」当天放弃 ——
        于是每天都是第 1 次上报后就放弃，永远停在 5/30。
@@ -760,7 +762,10 @@ const __scBgKeepAlive = (function() {
         PROMO_PREFIX: /^edge_browsing_streak/i,
         ACTIVATION_OFFER: "edge_flight_1_ww_treatment_eligible",
         TARGET_MINUTES: 30,
-        MAX_EXTRA_ROUNDS: 3,
+        /* 报满 6 次（30 分钟）服务端还没翻 complete 时，最多再补 1 轮。
+           以前是 3 轮（等于最多认 2 小时浏览），既没必要也容易把分钟数刷超；
+           daily_minutes_max 只有 75，补 1 轮封顶 60 分钟已经够等延迟记账。 */
+        MAX_EXTRA_ROUNDS: 1,
     };
 
     /* 面板可下发的任务开关（zy.py 的 BING_TASKS 环境变量 → 端口表 tasks 字段 → 这里）。
@@ -8584,44 +8589,6 @@ const __scBgKeepAlive = (function() {
             Utils.log("🌐", `Edge 浏览连签任务已完成！（今日 ${EDGE.TARGET_MINUTES} 分钟浏览已记账）`);
         },
 
-        /* 搜索收尾顺手推一把「Edge 浏览连续打卡」（v1.3.20）。
-
-           这个活动的真实口径（2026-12-09 用面板截图核对）：
-             · 面板写「每天使用 Edge 浏览 30 分钟」，进度是「分钟: 30/30」；
-             · 服务端 report_per_minutes = 5 → 一次上报只记 5 分钟；
-             · 所以要 6 次 × 5 分钟、每 5 分钟一次，才可能凑满 30 分钟。
-           v1.3.19 曾在这里「一次 amount=5 就判完成」，是错的：那只是往 30 分钟里
-           加 5 分钟，把 5/30 当成 30/30 收工。今天能到 30/30，是之前几次上报累计出来的。
-
-           这里不再自己算账，直接交给 run()：它自带
-             · enabled / token / 锁（不会和心跳上的 EdgePacer 重复上报）
-             · 5 分钟窗口节流（没到点安静返回，不连发）
-             · 判重、跨轮累计、服务端 complete 回读
-           到点就报一次，没到点什么都不做 —— 搜索收尾只是「顺手多给一个触发时机」。 */
-        async quickFinish(tag = "") {
-            try {
-                if (!this.enabled()) return false;
-                const st = this.state();
-                if (st.complete) return true;
-                if (st.giveUp) return false;
-                const before = Number(st.count) || 0;
-                await this.run();
-                const after = this.state();
-                if (after.complete && !st.complete) {
-                    Utils.log("🌐", `Edge 浏览连续打卡：${tag ? tag + "时" : ""}服务端已确认完成`
-                        + `（第 ${after.count} 次上报，累计 ${EDGE.TARGET_MINUTES} 分钟已满）`);
-                    return true;
-                }
-                if ((Number(after.count) || 0) > before) {
-                    Utils.log("🌐", `Edge 浏览连续打卡：${tag ? tag + "时" : ""}已上报第 `
-                        + `${after.count}/${after.total || "?"} 次（服务端尚未确认完成）`);
-                }
-                return false;
-            } catch (_) {
-                return false;
-            }
-        },
-
         async step() {
             const st = this.state();
             const totalOf = () => st.total || Math.ceil(EDGE.TARGET_MINUTES / Math.max(1, st.intervalMin));
@@ -8727,6 +8694,10 @@ const __scBgKeepAlive = (function() {
                     + `服务端累计满 ${EDGE.TARGET_MINUTES} 分钟即完成；第 1 次约 ${win} 分钟后）`);
                 return { done: false, count: 0, total, waitMs: win * 60 * 1000 };
             }
+            /* 节流（v1.3.22）：两条都必须满足才允许上报 ——
+               ① 距「开始累计」锚点至少 (count+1) 个窗口：不许提前预支没过去的时间；
+               ② 距上一次上报至少 1 个窗口：不许连发。
+               于是「30 分钟」就是真的 30 分钟：5 分钟一档、6 档，多快的任务都不会一次报两次。 */
             {
                 const winMs = Math.max(1, st.intervalMin) * 60 * 1000;
                 const byAnchor = st.startAt + (st.count + 1) * winMs;
@@ -8766,7 +8737,10 @@ const __scBgKeepAlive = (function() {
 
             /* 一次上报 = 一个计费窗口（report_per_minutes，通常是 5 分钟）。
                amount 传窗口个数：传 1 → 记 5 分钟；传 5 → 服务端直接记 25 分钟（12-10 实测）。
-               一天 30 分钟 = 6 次 × amount:1，这才对得上「真的在浏览」。 */
+               一天 30 分钟 = 6 次 × amount:1，节奏必须跟真实流逝的时间对齐：
+               上面已按「锚点 + 上次上报」算出 dueAt，没到点根本走不到这里。
+               这里只记下真实间隔，方便看日志核对「是不是 5 分钟一次」。 */
+            const prevLast = Number(st.last) || 0;
             const res = await API.reportEdgeActivity({
                 offerid: st.offerid, type: st.type, region, amount: 1
             });
@@ -8776,14 +8750,16 @@ const __scBgKeepAlive = (function() {
                 return { done: false, count: st.count, total, waitMs: 5 * 60 * 1000 };
             }
             const dup = !!(res.response && res.response.isDuplicate === true);
-            st.last = Date.now();
-            st.sync = Date.now();
+            const now = Date.now();
+            st.last = now;
+            st.sync = now;
             if (!dup) st.count = Math.min(st.count + 1, total);
             this.save(st);
             const minsNow = Math.min(EDGE.TARGET_MINUTES, st.count * Math.max(1, st.intervalMin));
+            const gapMin = prevLast ? Math.round((now - prevLast) / 60000) : 0;
             Utils.log(dup ? "🟡" : "🟢",
                 `Edge 浏览连签：第 ${st.count}/${total} 次上报${dup ? "（被判重，未记账）" : "已记账"}`
-                + `（累计约 ${minsNow}/${EDGE.TARGET_MINUTES} 分钟）`);
+                + `（${gapMin ? `距上次 ${gapMin} 分钟，` : ""}累计约 ${minsNow}/${EDGE.TARGET_MINUTES} 分钟）`);
 
             await Utils.delay(Utils.randomRange(2000, 4000));
             const after = await API.getEdgeProfile(region);
@@ -10911,11 +10887,6 @@ const __scBgKeepAlive = (function() {
                             catch (e) { Utils.log("🟡", `热搜词准备失败：${e && e.message ? e.message : e}`); }
                         }
                         await withRetry(() => this.doSearch(roundDeadline), "搜索");
-                        /* Edge 浏览连续打卡要「每天 30 分钟」，服务端一次只记 5 分钟
-                           （6 次 × 5 分钟）。借搜索收尾多给一个触发时机：
-                           run() 自带 5 分钟窗口节流，没到点什么都不做，
-                           到点就报一次，和心跳上的 EdgePacer 共用同一把锁。 */
-                        try { await EdgeStreak.quickFinish("搜索收尾"); } catch (_) {}
                     } },
                     { name: "连签检测", run: async () => {
                         if (!dueThisRound["连签检测"]) return;

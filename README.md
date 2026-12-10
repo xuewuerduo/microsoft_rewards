@@ -9,7 +9,7 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.21** | 第 4 行 `// @version` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.22** | 第 4 行 `// @version` |
 | 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.37 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
@@ -632,15 +632,20 @@ Edge 客户端每次搜索都会自动往 Bing URL 上注入的 partner code（�
 | `amount=5` ×1（**已废弃的错做法**） | **25/30** | 0 | False | 3801 |
 | `amount=5` ×1 | **30/30** | 5 | **True** | 3806 (+5) |
 
-`complete` 只在攒满 30 分钟时才翻。脚本现在的做法：**每 5 分钟窗口上报一次 `amount=1`、
-最多 6 次、服务端一说 `complete` 就停**；`quickFinish` 只是转调 `run()`（共用
-`Config.edgeLock`，不会和心跳上的 `EdgePacer` 重复上报）。
+`complete` 只在攒满 30 分钟时才翻。脚本现在的做法（v1.3.22 定稿）：**每 5 分钟窗口上报一次
+`amount=1`、每天最多 6 次、服务端一说 `complete` 就停**，而且「30 分钟」就是真的 30 分钟：
+
+- 只有距「开始累计」锚点满 `(次数+1) × 5 分钟`、并且距上次上报满 5 分钟，才允许上报；
+- 所以任务跑得再快也不会 6 分钟报两次 —— 没过去的时间不许预支，也不许补发；
+- Edge 不再挂在搜索收尾上（`quickFinish` 已删除），只由轮内心跳（每 20 秒检查一次，
+  到点才报）和任务顺序里独立的「Edge」这一步触发。
 
 本机想复现/验证：`python tools/edge_minutes_test.py --report --count 6 --interval 300`
 （用已登录 profile 的副本起独立浏览器，一次 `amount=1` 看面板是否 +5 分钟），
 或 `python tools/edge_local_test.py --variants` 逐组 payload 试上报。
 分钟数只能在面板 `rewards.bing.com/dashboard` 的「Microsoft Edge / 分钟: x/30」上看，
-DAPI 里读不到；脚本日志里的「累计约 N/30 分钟」是按 `次数 × 5` 折算的。
+DAPI 里读不到；脚本日志里的「累计约 N/30 分钟」是按 `次数 × 5` 折算的，并会打出真实间隔
+（`距上次 6 分钟`），可以用它核对节奏对不对。
 
 **`💤 轮间休息中（本次是最后一个槽，下一次唤醒正常开跑）` 是出错了吗？**
 不是。休息槽是「醒来一行日志就退出」，这句话表示这次休息是本轮的最后一次，下一次唤醒就正常开跑。
