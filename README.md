@@ -9,7 +9,7 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.28** | 第 4 行 `// @version` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.29** | 第 4 行 `// @version` |
 | 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.39 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
@@ -668,6 +668,10 @@ Edge 客户端每次搜索都会自动往 Bing URL 上注入的 partner code（�
   （DAPI 的 promotions 不回这个字段）。读不到才退回估算，汇总里标「（估）」，
   估算且满格会显示「（估，待服务端确认）」。真值落后于本地声称时另打一条
   `🟡 服务端只认到 25/30 分钟（…差 5 分钟）`，账实差一眼可见。
+- **上报后当场刷新估算**（v1.3.29）：`serverMin` 以前只在上报前刷新，于是「刚报完第 1 次」
+  的汇总会显示上一档的 0/30。现在 `refreshEstimate()` 在 count 变化的三处就地折算；
+  同时给真值记 `serverAt`，上报后那次 profile 回读（DAPI 没有分钟字段）不会再把
+  15 分钟内刚读到的真值盖成估算。
 
 本机想复现/验证：`python tools/edge_minutes_test.py --report --count 6 --interval 300`
 （用已登录 profile 的副本起独立浏览器，一次 `amount=1` 看面板是否 +5 分钟），

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.28
+// @version      1.3.29
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -8489,7 +8489,11 @@ const __scBgKeepAlive = (function() {
                 /* serverMin/Max 是不是「count×5」折算值（true=估算，false=服务端真值）。
                    v1.3.25 起页面能读到真值，估算只作兜底；汇总要标出来，别让
                    「30/30 却未完成」这种自相矛盾再骗人。 */
-                serverEst: true
+                serverEst: true,
+                /* 真值是几点读到的（v1.3.29）。上报后还会再 syncFromPromo 一次，
+                   而 DAPI 里没有分钟字段 —— 那一趟会把刚读到的真值又盖成估算。
+                   记下时间戳，15 分钟内不让估算覆盖它。 */
+                serverAt: 0
             };
             if (st.date !== today) return base;
             const intervalMin = Number(st.intervalMin) || 5;
@@ -8519,6 +8523,7 @@ const __scBgKeepAlive = (function() {
                 serverMin: Number(st.serverMin) || 0,
                 serverMax: Number(st.serverMax) || 0,
                 serverEst: st.serverEst !== false,
+                serverAt: Number(st.serverAt) || 0,
                 /* 本轮「开始累计」的锚点。服务端记的是「你实际浏览了多久」，
                    所以第 1 次上报也必须先真的过去一个计费窗口，
                    不能脚本一启动就立刻拍一次「已浏览 5 分钟」。 */
@@ -8608,15 +8613,20 @@ const __scBgKeepAlive = (function() {
             const max = pickNum(attr.minutesMax, attr.minuteMax,
                 attr.targetMinutes, attr.totalMinutes);
             const sane = (v, limit) => (v != null && v >= 0 && v <= limit);
-            if (sane(cur, 24 * 60)) { st.serverMin = cur; st.serverEst = false; }
+            if (sane(cur, 24 * 60)) { st.serverMin = cur; st.serverEst = false; st.serverAt = Date.now(); }
             else {
                 /* 这个活动服务端压根不回分钟字段（只回 complete），DAPI 的 progress 是积分口径。
                    所以按「已上报次数 × 每窗分钟数」折算一份本地分钟进度，
                    否则汇总会永远显示 0/30（面板却已经 25/30），看起来像没记账。
-                   ⚠ 这是估算：v1.3.25 起 step() 会用页面真值覆盖它，覆盖后 serverEst=false。 */
-                st.serverMin = Math.min(EDGE.TARGET_MINUTES,
-                    (Number(st.count) || 0) * Math.max(1, Number(st.intervalMin) || 5));
-                st.serverEst = true;
+                   ⚠ 这是估算：v1.3.25 起 step() 会用页面真值覆盖它，覆盖后 serverEst=false。
+                   ⚠ v1.3.29：上报后还会再走一次本函数，必须保护刚读到的真值不被估算覆盖。 */
+                const fresh = st.serverEst === false && Number(st.serverAt) > 0
+                    && (Date.now() - Number(st.serverAt) < 15 * 60 * 1000);
+                if (!fresh) {
+                    st.serverMin = Math.min(EDGE.TARGET_MINUTES,
+                        Math.max(0, Number(st.count) || 0) * Math.max(1, Number(st.intervalMin) || 5));
+                    st.serverEst = true;
+                }
             }
             if (sane(max, 24 * 60) && max > 0) st.serverMax = max;
             /* 服务端没给可信分钟数时，目标时长就是活动规定的 30 分钟。
@@ -8630,6 +8640,24 @@ const __scBgKeepAlive = (function() {
                 st.serverMin = EDGE.TARGET_MINUTES;
             }
             st.sync = Date.now();
+            return st;
+        },
+
+        /* 上报/重置之后立刻把「估算版分钟」刷新一版（v1.3.29）。
+           之前只有 syncFromPromo / readServerMinutes 会刷新 serverMin，而这两处都在
+           **上报之前**跑。12-10 16:02 的顺序正好暴露了这一点：
+             16:02:20 只读检查（count=0）→ serverMin=0
+             16:02:24 第 1 次上报成功（count=1）
+             16:02:26 汇总 → 显示「0/30 分钟（估）」，和上面那行「累计约 5/30」对不上
+           上报后还会回读一次 profile（syncFromPromo 会重算估算），但那一步带 2~4 秒
+           随机延时，汇总经常在它之前就跑完了。这里在上报当场补一次，不等回读。
+           ⚠ serverEst=false 表示手里已经是服务端真值，绝不能被估算盖掉。 */
+        refreshEstimate(st) {
+            if (!st || st.serverEst === false) return st;
+            const per = Math.max(1, Number(st.intervalMin) || 5);
+            st.serverMin = Math.min(EDGE.TARGET_MINUTES,
+                Math.max(0, Number(st.count) || 0) * per);
+            if (!(Number(st.serverMax) > 0)) st.serverMax = EDGE.TARGET_MINUTES;
             return st;
         },
 
@@ -8762,6 +8790,7 @@ const __scBgKeepAlive = (function() {
                     st.serverMin = Math.min(truth.cur, truth.max);
                     st.serverMax = truth.max;
                     st.serverEst = false;
+                    st.serverAt = Date.now();
                     if (wasEst && est > truth.cur) {
                         Utils.log("🟡", `Edge 连签：服务端只认到 ${truth.cur}/${truth.max} 分钟`
                             + `（本地已记 ${st.count} 次 ≈ ${est} 分钟，差 ${est - truth.cur} 分钟）`);
@@ -8785,6 +8814,7 @@ const __scBgKeepAlive = (function() {
                 try { GM_setValue("Config.edgeNotifiedDate", ""); } catch (_) {}
                 /* 重来一轮 = 重新计时，第 1 次上报照样要等满一个窗口（随机值也重掷） */
                 st.startAt = 0; st.jitterMs = 0;
+                this.refreshEstimate(st);
                 this.save(st);
             }
             /* 走到这儿说明服务端还没做完，且（按已知窗口）已经到点。
@@ -8844,6 +8874,8 @@ const __scBgKeepAlive = (function() {
                    随机上浮也重掷，别把上一轮的值带过来。 */
                 st.startAt = Date.now();
                 st.jitterMs = this.rollJitter(Math.max(1, st.intervalMin) * 60 * 1000);
+                /* 重来一轮 → 估算也该归零（真值在手时 refreshEstimate 不动它） */
+                this.refreshEstimate(st);
                 this.save(st);
                 Utils.log("🟡", `Edge 浏览连签：服务端未确认完成，第 ${st.extra}/${EDGE.MAX_EXTRA_ROUNDS} 轮重新累计`
                     + `（第 1 次约 ${((Math.max(1, st.intervalMin) * 60000 + st.jitterMs) / 60000).toFixed(1)} 分钟后）`);
@@ -8874,6 +8906,8 @@ const __scBgKeepAlive = (function() {
             if (!dup) st.count = Math.min(st.count + 1, total);
             /* 每报一次重掷下一档的随机上浮：5 分钟窗口 → 5.1~7.0 分钟 */
             st.jitterMs = this.rollJitter(Math.max(1, st.intervalMin) * 60 * 1000);
+            /* 当场把估算版分钟同步到最新 count，别等 2~4 秒后的 profile 回读（v1.3.29） */
+            this.refreshEstimate(st);
             this.save(st);
             const minsNow = Math.min(EDGE.TARGET_MINUTES, st.count * Math.max(1, st.intervalMin));
             const gapMs = prevLast ? (now - prevLast) : 0;
