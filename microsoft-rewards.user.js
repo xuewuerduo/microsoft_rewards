@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.24
+// @version      1.3.25
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -8485,7 +8485,11 @@ const __scBgKeepAlive = (function() {
                 /* 服务端最近一次回读到的进度（分钟）。汇总只认它和 complete，
                    不再拿本地的「已上报次数」冒充进度 —— 那是脚本内部计数，
                    跟页面上「分钟: 30/30」根本不是一回事。 */
-                serverMin: 0, serverMax: 0
+                serverMin: 0, serverMax: 0,
+                /* serverMin/Max 是不是「count×5」折算值（true=估算，false=服务端真值）。
+                   v1.3.25 起页面能读到真值，估算只作兜底；汇总要标出来，别让
+                   「30/30 却未完成」这种自相矛盾再骗人。 */
+                serverEst: true
             };
             if (st.date !== today) return base;
             const intervalMin = Number(st.intervalMin) || 5;
@@ -8514,6 +8518,7 @@ const __scBgKeepAlive = (function() {
                 giveUp: !!st.giveUp,
                 serverMin: Number(st.serverMin) || 0,
                 serverMax: Number(st.serverMax) || 0,
+                serverEst: st.serverEst !== false,
                 /* 本轮「开始累计」的锚点。服务端记的是「你实际浏览了多久」，
                    所以第 1 次上报也必须先真的过去一个计费窗口，
                    不能脚本一启动就立刻拍一次「已浏览 5 分钟」。 */
@@ -8557,6 +8562,31 @@ const __scBgKeepAlive = (function() {
             return /^\d+$/.test(t) ? t : "714";
         },
 
+        /* 服务端的「权威分钟」其实在连签页面的 SSR 数据里：
+              "streak":{"activitiesCompleted":25,"activitiesLabel":"Minutes_ProgressLabel","activitiesTotal":30,...}
+           DAPI 的 promotions 完全不回这个字段（只有一个积分口径的 progress=0/120），
+           所以以前只能拿 count×5 折算 —— 于是出现「⏳ 30/30 分钟」却 complete=false 的
+           自相矛盾（12-10 dehongliu：报了 6 档、折算是 30/30、服务端就是不结算）。
+           这里把真值抠出来，日志和汇总才有意义：到底差几分钟一眼可见。
+           读不到就返回 null，调用方继续用折算值（不会更糟）。 */
+        async readServerMinutes() {
+            try {
+                const html = await Utils.xhr({
+                    url: "https://rewards.bing.com/earn?section=streaks",
+                    headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/earn" }
+                });
+                if (!html) return null;
+                const clean = String(html).replace(/\\"/g, '"');
+                const m = clean.match(/"activitiesCompleted":(\d+),"activitiesLabel":"Minutes_ProgressLabel","activitiesTotal":(\d+)/);
+                if (m) return { cur: Number(m[1]), max: Number(m[2]) };
+                const m2 = clean.match(/(?:分钟|Minutes)\s*[:：]\s*(\d+)\s*\/\s*(\d+)/);
+                if (m2) return { cur: Number(m2[1]), max: Number(m2[2]) };
+                return null;
+            } catch (_) {
+                return null;
+            }
+        },
+
         /* 把服务端 promo 的「是否完成 / 已浏览分钟」抄进本地，汇总只认它。
            ⚠ attr.max/value 是积分不是分钟（常见 120），分钟字段只认名字带 minute 的。 */
         syncFromPromo(st, promo) {
@@ -8578,13 +8608,15 @@ const __scBgKeepAlive = (function() {
             const max = pickNum(attr.minutesMax, attr.minuteMax,
                 attr.targetMinutes, attr.totalMinutes);
             const sane = (v, limit) => (v != null && v >= 0 && v <= limit);
-            if (sane(cur, 24 * 60)) st.serverMin = cur;
+            if (sane(cur, 24 * 60)) { st.serverMin = cur; st.serverEst = false; }
             else {
                 /* 这个活动服务端压根不回分钟字段（只回 complete），DAPI 的 progress 是积分口径。
                    所以按「已上报次数 × 每窗分钟数」折算一份本地分钟进度，
-                   否则汇总会永远显示 0/30（面板却已经 25/30），看起来像没记账。 */
+                   否则汇总会永远显示 0/30（面板却已经 25/30），看起来像没记账。
+                   ⚠ 这是估算：v1.3.25 起 step() 会用页面真值覆盖它，覆盖后 serverEst=false。 */
                 st.serverMin = Math.min(EDGE.TARGET_MINUTES,
                     (Number(st.count) || 0) * Math.max(1, Number(st.intervalMin) || 5));
+                st.serverEst = true;
             }
             if (sane(max, 24 * 60) && max > 0) st.serverMax = max;
             /* 服务端没给可信分钟数时，目标时长就是活动规定的 30 分钟。
@@ -8719,6 +8751,24 @@ const __scBgKeepAlive = (function() {
             const total = st.total;
             /* 先把服务端的真实进度抄下来：汇总读的是这一份，不是本地 count */
             this.syncFromPromo(st, promo);
+            /* DAPI 只回 complete、不回分钟。真正的「分钟: x/30」藏在连签页面里，
+               这里补一次（每档一次请求，一天最多 6~7 次，可忽略）。
+               读到真值就覆盖估算，并在「真值落后于本地声称」时打一条，方便核对账实差。 */
+            {
+                const truth = String(attr.complete).toLowerCase() === "true" ? null : await this.readServerMinutes();
+                if (truth && truth.max > 0 && truth.cur >= 0 && truth.cur <= 24 * 60) {
+                    const est = Number(st.serverMin) || 0;
+                    const wasEst = st.serverEst !== false;
+                    st.serverMin = Math.min(truth.cur, truth.max);
+                    st.serverMax = truth.max;
+                    st.serverEst = false;
+                    if (wasEst && est > truth.cur) {
+                        Utils.log("🟡", `Edge 连签：服务端只认到 ${truth.cur}/${truth.max} 分钟`
+                            + `（本地已记 ${st.count} 次 ≈ ${est} 分钟，差 ${est - truth.cur} 分钟）`);
+                    }
+                }
+                this.save(st);
+            }
 
             if (String(attr.complete).toLowerCase() === "true") {
                 st.complete = true;
@@ -8934,6 +8984,8 @@ const __scBgKeepAlive = (function() {
                一律视为误读 —— 分母退回 EDGE.TARGET_MINUTES（30）。 */
             const rawMax = Number(st.serverMax) || 0;
             const maxMin = (rawMax > 0 && rawMax <= EDGE.TARGET_MINUTES * 2) ? rawMax : EDGE.TARGET_MINUTES;
+            /* 未完成 + serverEst=true ⇒ 这个分钟数是 count×5 折算的，不是服务端真值 */
+            const est = st.serverEst !== false && !done;
             let curMin = Number(st.serverMin) || 0;
             if (done) curMin = maxMin;
             if (!(curMin >= 0) || curMin > maxMin) curMin = 0;
@@ -8944,8 +8996,13 @@ const __scBgKeepAlive = (function() {
                 count,
                 total: st.total || 0,
                 /* 分钟口径：与服务端面板一致；读不到服务端值时才退回「已完成/未完成」 */
-                minutes: { cur: curMin, max: maxMin, known: Number(st.serverMax) > 0 || done },
-                text: `${curMin}/${maxMin} 分钟`
+                /* known=服务端真值；est=count×5 折算（页面没读到时的兜底） */
+                minutes: {
+                    cur: curMin, max: maxMin,
+                    known: !est && (Number(st.serverMax) > 0 || done),
+                    est
+                },
+                text: `${curMin}/${maxMin} 分钟${!est ? "" : (curMin >= maxMin ? "（估，待服务端确认）" : "（估）")}`
             };
         }
     };

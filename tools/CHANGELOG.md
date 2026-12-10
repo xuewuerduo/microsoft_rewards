@@ -15,7 +15,50 @@
 
 ---
 
-## v1.3.24 · 2026-12-10（脚本本体：Edge「已完成」通知每天只发一次）
+## v1.3.25 · 2026-12-10（脚本本体：Edge 分钟数改读服务端真值）
+
+> `microsoft-rewards.user.js` 1.3.24 → **1.3.25**。上报节奏一行未改。
+
+### 一、现象
+
+dehongliu 14:08 的轮末汇总：`🌐 Edge 浏览连签 · ⏳ 30/30 分钟` —— 满格却是未完成。
+这个「30/30」不是服务端给的，是 `syncFromPromo()` 的兜底折算 `count × intervalMin = 6 × 5`。
+**脚本从来没读到过服务端分钟**，一直在自己算自己。
+
+### 二、真值在哪
+
+`rewards.bing.com/earn?section=streaks` 的 SSR 数据（12-10 本机实抓）：
+
+```html
+<div ...>分钟: 30/30</div>
+"streak":{"activitiesCompleted":30,"activitiesLabel":"Minutes_ProgressLabel","activitiesTotal":30,...
+```
+
+DAPI 的 promotions 不回这个字段（那里只有积分口径的 `progress=0/120`）。
+
+### 三、改法
+
+- 新增 `EdgeStreak.readServerMinutes()`：GET 连签页面，先精确匹配 `activitiesCompleted/activitiesTotal`，
+  再退回 `分钟: N/M` 文本；读不到返回 null。
+- `step()` 拿完 promo 后读一次（仅未完成时），覆盖估算、置 `serverEst=false`；
+  真值 < 本地声称时打 🟡「服务端只认到 25/30 分钟（本地已记 6 次 ≈ 30 分钟，差 5 分钟）」。
+- `summary()`：估算时显示 `（估）`，估算且满格显示 `（估，待服务端确认）`，不再出现「满格 ⏳」误导。
+- `st.serverEst` 新字段随 `Config.edge` 持久化，老状态缺省按估算处理。
+
+### 四、验证
+
+`/tmp/edge_minutes_read_1325_test.js` **6/6**（真实页面样本 30/30、改成 25/30、纯文本、
+i18n 占位符不误判、无数据降级）＋ v1.3.24 通知测试 6/6 未回退。`node --check` 全绿。
+
+### 五、下次看日志
+
+`🟡 Edge 连签：服务端只认到 X/30 分钟（…差 Y 分钟）` 出现 = 服务端确实少认，差多少直接可读。
+
+### 六、暂不处理
+
+「报满 6 档仍未完成 → 整轮重置」的策略保留：先拿到真实差距，再决定改「补 1 档」还是查服务端口径。
+
+---
 
 > `microsoft-rewards.user.js` 1.3.23 → **1.3.24**。没动 `zy.py` / `sc_deploy.py` / 镜像。
 > 上报节奏一行未改（仍是 v1.3.23 的 5~7 分钟随机、6 档）。

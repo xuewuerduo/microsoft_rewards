@@ -343,6 +343,9 @@ def main():
     ap.add_argument("--port", type=int, default=9222, help="CDP 调试端口，默认 9222")
     ap.add_argument("--region", default="cn", help="x-rewards-country，默认 cn")
     ap.add_argument("--variants", action="store_true", help="逐组试上报并回读")
+    ap.add_argument("--dump", action="store_true", help="打印目标活动的 attributes 全量与所有 edge 相关 promo")
+    ap.add_argument("--page", action="store_true",
+                    help="不取 token，直接打开 rewards.bing.com/earn?section=streaks 抓页面里的「分钟」")
     args = ap.parse_args()
 
     major = chromium_version()
@@ -352,6 +355,27 @@ def main():
 
     profile = copy_profile(args.profile)
     launch(profile, args.port)
+
+    if args.page:
+        print("\n[page] 打开 rewards.bing.com/earn?section=streaks（用 profile 自带 cookie，不取 token）")
+        s = new_tab(args.port, edge_ua, None, major)
+        s.goto("https://rewards.bing.com/earn?section=streaks", 12)
+        txt = s.body()
+        html = s.ev("document.documentElement.outerHTML") or ""
+        print("  innerText %d 字符 / outerHTML %d 字符" % (len(txt), len(html)))
+        seen = set()
+        for tag, src in (("TEXT", txt), ("HTML", html)):
+            for m in re.finditer(r".{0,90}(?:minut|分钟).{0,90}", src or "", re.I):
+                frag = " ".join(m.group(0).split())
+                if frag in seen:
+                    continue
+                seen.add(frag)
+                print("  [%s] %s" % (tag, frag))
+        if not seen:
+            print("  （页面里没有 minute / 分钟 字样 —— 说明分钟数不在 HTML，得走接口）")
+        print("\n  —— 页面正文前 800 字 ——")
+        print("  " + (txt or "")[:800].replace("\n", "\n  "))
+        return
 
     print("\n[1] 取 access_token（静默 OAuth）")
     token = get_token(args.port)
@@ -376,6 +400,16 @@ def main():
         print("    %-18s %s" % (k, v))
 
     if not args.variants:
+        if args.dump:
+            p = find_promo(resp_edge) or {}
+            print("\n[3b] 目标活动 attributes 全量")
+            print(json.dumps(p.get("attributes") or {}, ensure_ascii=False, indent=2))
+            print("\n[3c] 所有 edge 相关 promo 的 name / attributes")
+            for q in ((resp_edge or {}).get("promotions") or []):
+                if "edge" not in str(q.get("name") or "").lower():
+                    continue
+                print("  · %s" % q.get("name"))
+                print("    %s" % json.dumps(q.get("attributes") or {}, ensure_ascii=False)[:600])
         print("\n（加 --variants 才会真的发上报；上面这份快照就是服务端认定的当前状态）")
         return
 
