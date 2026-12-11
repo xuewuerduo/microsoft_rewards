@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.31
+// @version      1.3.32
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -1473,7 +1473,7 @@ const __scBgKeepAlive = (function() {
             this._ckAt = now;
             Utils._ckReady = () => header;
 
-            const hasSession = ["MSPAuth", "MSPProf", "WLSSC", "NAP"].some(n => seen.has(n));
+            const hasSession = [...seen.keys()].some(n => /auth|msa|msp|rpsec|wlssc|anon/i.test(n));
             if (header) {
                 Utils.log(hasSession ? "🔑" : "🟡",
                     `已读取 ${seen.size} 个 cookie${hasSession ? "（含登录会话）" : "（缺少会话 cookie，可能未登录）"}`
@@ -1482,6 +1482,42 @@ const __scBgKeepAlive = (function() {
                 Utils.log("🟡", "读不到任何 cookie：后台请求将没有登录态（GM_cookie 是否已授权？）");
             }
             return header;
+        },
+
+        /* 容器里的 cookie 清单（v1.3.32）：只回答一个问题 ——
+           「脚本读到的这些 cookie 里，有没有 rewards 的登录态」。
+           有 → 页面仍不给数据就是服务端的事；没有 → 再怎么请求都没用，得让 profile 真登录一次。
+           以前只在 getCookieHeader 被调用时打一行「已读取 N 个 cookie」（容器的日志里一次都没出现，
+           因为那条路径要等 5 分钟缓存过期），且只认 [MSPAuth,MSPProf,WLSSC,NAP] 四个老名字。 */
+        async cookieAudit() {
+            const read = (filter) => new Promise(resolve => {
+                let settled = false;
+                const done = v => { if (!settled) { settled = true; resolve(v); } };
+                setTimeout(() => done(null), 2500);
+                try {
+                    if (typeof GM_cookie === "undefined" || !GM_cookie || typeof GM_cookie.list !== "function") done(null);
+                    else GM_cookie.list(filter, cookies => done(Array.isArray(cookies) ? cookies : []));
+                } catch (_) { done(null); }
+            });
+            const groups = await Promise.all([
+                read({}),
+                read({ domain: "bing.com" }),
+                read({ url: "https://rewards.bing.com/" })
+            ]);
+            const seen = new Map();
+            for (const g of groups) {
+                for (const c of (g || [])) {
+                    const n = String((c && c.name) || "");
+                    const dom = String((c && c.domain) || "");
+                    /* 域名过滤只留 bing / live / microsoft：别把一堆无关 cookie 算进「登录态」 */
+                    if (!n || !/bing\.com|live\.com|microsoft\.com/i.test(dom)) continue;
+                    seen.set(n, c);
+                }
+            }
+            /* 登录态 cookie 的名字各时期不同（_C_Auth / RPSSecAuth / MSPAuth / .MSA…），
+               不写死名单，按语义挑：带 auth / msa / msp / rpsec / wlssc / anon 的就算。 */
+            const auth = [...seen.keys()].filter(n => /auth|msa|msp|rpsec|wlssc|anon/i.test(n));
+            return { total: seen.size, auth };
         },
 
         isJSON(s) {
@@ -8601,38 +8637,101 @@ const __scBgKeepAlive = (function() {
             ];
             const why = [];
             for (const t of tries) {
-                let html = "";
-                try {
-                    html = await Utils.xhr({
-                        url,
-                        headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/earn" },
-                        timeout: 20000,
-                        ...t.opt
-                    });
-                } catch (e) {
-                    why.push(`${t.tag}: 请求失败（${String((e && e.message) || e).slice(0, 60)}）`);
-                    continue;
-                }
-                if (!html) { why.push(`${t.tag}: 空响应`); continue; }
-                const s = String(html);
-                /* 301/302 被 xhr 当成「结果」返回，值就是 Location —— 那不是页面 */
-                if (/^\s*https?:\/\//i.test(s)) {
-                    why.push(`${t.tag}: 被重定向（${s.slice(0, 90)}）`);
-                    continue;
-                }
-                const got = this.parseMinutes(s);
-                if (got) {
-                    this._minutesDiag(true, "", got);
-                    return got;
-                }
-                const plain = s.replace(/\\"/g, '"');
-                why.push(`${t.tag}: 页面里没有分钟数据（${s.length} 字符`
-                    + (/Minutes_ProgressLabel/.test(plain) ? "，有标签无数值" : "")
-                    + (/(login\.live\.com|Sign in|登录)/.test(plain) ? "，像未登录页" : "")
-                    + "）");
+                const got = await this._fetchMinutes(url, t, why);
+                if (got) return got;
             }
+            /* v1.3.32：两条路都没拿到页内数据时，先查「容器里到底有没有 rewards 登录态」，
+               再用 cookie:false 走一遍 rewards 的 302 链 —— 浏览器 jar 里有 MSA 登录，
+               这条链是无感授权，服务端会把 _C_Auth 之类 Set-Cookie 落在 jar 里，
+               之后的请求自然就带上了。一天只热身一次（多了纯属白打请求）。
+               热身后仍然没有 = 这个 profile 在 rewards 站确实没登录，只能人工登录一次。 */
+            if (await this._warmOnce()) {
+                /* 热身那一次的原因单独丢一个数组：它只在这一天第一次失败时存在，
+                   混进 why 会让「同因去重」失效（第一次 3 条原因、后面 2 条，永远对不上）。 */
+                const got = await this._fetchMinutes(url, { tag: "热身之后", opt: { cookie: false } }, [], "热身登录态后");
+                if (got) return got;
+            }
+            /* 失败原因里补一行 cookie 实况：下次日志就能一眼分清
+               「脚本读不到 cookie」和「cookie 有、服务端就是不给连签数据」。 */
+            try {
+                const au = await API.cookieAudit();
+                why.push(`登录cookie：${au.auth.length ? au.auth.join(",") : "无"}（共 ${au.total} 个）`);
+            } catch (_) {}
             this._minutesDiag(false, why.join("；"));
             return null;
+        },
+
+        /* 取一次连签页并抠分钟数（v1.3.32）。
+           改用 xhrFull 是因为它回报 finalUrl —— 1.3.30 只能看到「347517 字符、有标签无数值」，
+           分不清是「被跳到登录页」还是「落地 rewards 但服务端给了未登录版本」，
+           而这两件事的处理方式完全不同（前者补登录态，后者只能人工登录）。 */
+        async _fetchMinutes(url, t, why, note) {
+            let r = null;
+            try {
+                r = await Utils.xhrFull({
+                    url,
+                    headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/earn" },
+                    timeout: 20000,
+                    ...t.opt
+                });
+            } catch (e) {
+                why.push(`${t.tag}: 请求失败（${String((e && e.message) || e).slice(0, 60)}）`);
+                return null;
+            }
+            const s = String((r && r.text) || "");
+            const land = String((r && r.finalUrl) || "");
+            if (!s) {
+                /* 有些管理器不跟随重定向，只把 Location 交回来 —— 那也是「跳走了」，不是空响应 */
+                if (r && r.location) why.push(`${t.tag}: 被重定向到 ${String(r.location).slice(0, 90)}`);
+                else why.push(`${t.tag}: 空响应（落地 ${land || "未知"}）`);
+                return null;
+            }
+            if (/\/\/login\.(live|microsoftonline)\.com/i.test(land)
+                || /^\s*https?:\/\/(login\.|account\.)/i.test(s)) {
+                why.push(`${t.tag}: 被跳到登录页（${(land || s).slice(0, 90)}）`);
+                return null;
+            }
+            const got = this.parseMinutes(s);
+            if (got) { this._minutesDiag(true, "", got, note); return got; }
+            const plain = s.replace(/\\"/g, '"');
+            why.push(`${t.tag}: 页面里没有分钟数据（${s.length} 字符`
+                + (/Minutes_ProgressLabel/.test(plain) ? "，有标签无数值" : "")
+                + `，落地 ${land || "未知"}）`);
+            return null;
+        },
+
+        /* 自动「取」一次 rewards 登录态：走 rewards 的 302 链让服务端把登录 cookie
+           落到浏览器 jar 里。全程用 cookie:false（浏览器自己的 cookie，含 HttpOnly），
+           不手拼 —— 手拼的那份缺 HttpOnly 会话 cookie，等于把登录态换成半个。
+           返回 true 表示今天已经热过身（无论成没成），调用方借此再读一次页面。 */
+        async _warmOnce() {
+            const today = Utils.getTodayNum();
+            if (Number(GM_getValue("Config.edgeWarmDate", 0)) === today) return false;
+            GM_setValue("Config.edgeWarmDate", today);
+            const before = await API.cookieAudit();
+            let land = "";
+            for (const u of ["https://rewards.bing.com/", "https://rewards.bing.com/earn?section=streaks"]) {
+                try {
+                    const r = await Utils.xhrFull({
+                        url: u, cookie: false, timeout: 20000,
+                        headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/earn" }
+                    });
+                    land = String((r && r.finalUrl) || land);
+                } catch (e) {
+                    land = `请求失败（${String((e && e.message) || e).slice(0, 40)}）`;
+                }
+                await Utils.delay(Utils.randomRange(900, 1800));
+            }
+            try { await API.getCookieHeader(true); } catch (_) {}
+            const after = await API.cookieAudit();
+            const added = after.auth.filter(n => !before.auth.includes(n));
+            Utils.log(after.auth.length ? "🔑" : "🟡",
+                `Edge 连签：自动取 rewards 登录态（落地 ${land || "未知"}）—— cookie ${before.total} → ${after.total} 个，`
+                + (after.auth.length
+                    ? `登录 cookie：${after.auth.join(",")}`
+                    + (added.length ? `（本次新增 ${added.join(",")}）` : "（本来就有）")
+                    : "没有任何登录 cookie（这个 profile 在 rewards 站未登录，需人工登录一次）"));
+            return true;
         },
 
         /* 从连签页 HTML 里抠「分钟: x/y」。
@@ -8671,7 +8770,7 @@ const __scBgKeepAlive = (function() {
 
         /* 真值读取的诊断：一天一条，原因变了再补一条。
            以前这条链全程静默，导致「容器里从来没读到过真值」只能靠汇总里的「（估）」倒推。 */
-        _minutesDiag(ok, why, got) {
+        _minutesDiag(ok, why, got, note) {
             const today = Utils.getTodayNum();
             let prev = null;
             try { prev = GM_getValue("Config.edgePageDiag", null); } catch (_) { prev = null; }
@@ -8679,7 +8778,8 @@ const __scBgKeepAlive = (function() {
             if (ok) {
                 if (sameDay && prev.ok) return;      /* 今天已确认读得到，别刷屏 */
                 try { GM_setValue("Config.edgePageDiag", { date: today, ok: true, why: "" }); } catch (_) {}
-                Utils.log("📄", `Edge 连签：连签页面读到服务端分钟 ${got.cur}/${got.max}（此后汇总按真值显示）`);
+                Utils.log("📄", `Edge 连签：连签页面读到服务端分钟 ${got.cur}/${got.max}`
+                    + `${note ? `（${note}）` : ""}（此后汇总按真值显示）`);
                 return;
             }
             /* 去重只按「原因类别」：原文里带页面字符数，每读一次都不一样，

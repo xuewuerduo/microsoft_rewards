@@ -9,7 +9,7 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.31** | 第 4 行 `// @version` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.32** | 第 4 行 `// @version` |
 | 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.39 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
@@ -692,6 +692,17 @@ Edge 客户端每次搜索都会自动往 Bing URL 上注入的 partner code（�
   11:32 又从头开一轮（重复签到、Edge 计数从 `1/6` 重来）。现在心跳标记移出运行缓存名单、
   改在跨天清理之后写；并新增 `liveOwner()` —— 上一轮心跳 90 秒内还刷过，就绝不判「离开很久」。
   同时「读不到服务端分钟」的日志按**原因类别**去重（原文里的页面字符数每次都不同，以前一天刷 5 条）。
+- **自动取一次 rewards 登录态**（v1.3.32）：cookie 本来就是自动读的（`GM_cookie.list` 全量 + 含
+  HttpOnly，`getCookieHeader` 拼 `Cookie` 头、`cookie:false` 时直接用浏览器 jar），缺的从来不是
+  「读」，而是**容器 profile 里 rewards 站没登录**。所以两条路都读不到页内分钟时，脚本会：
+  ① 用 `cookie:false` 走一遍 `rewards.bing.com` → `earn` 的 302 链（浏览器 jar 里有 MSA 登录时
+  这是无感授权，服务端会把 `_C_Auth` 之类 Set-Cookie 落到 jar 里），再读一次页面；
+  ② 顺手做一次 `cookieAudit()`：把 `_C_Auth / RPSSecAuth / MSPAuth / .MSA …` 这些登录 cookie
+  列进失败原因（`登录cookie：无（共 41 个）`）。
+  一天只热身一次。**脚本能自动做的到此为止**：refresh_token 只能换 DAPI 的 Bearer，
+  换不出页面 cookie；真没登录态时只能人工在容器里登录一次。
+  另外失败原因从「347517 字符、像未登录页」改成用 `xhrFull` 的 `finalUrl` 判定
+  「被跳到登录页」还是「落地 rewards 但服务端给的是未登录版本」——这两件事处理方式完全不同。
 
 本机想复现/验证：`python tools/edge_minutes_test.py --report --count 6 --interval 300`
 （用已登录 profile 的副本起独立浏览器，一次 `amount=1` 看面板是否 +5 分钟），

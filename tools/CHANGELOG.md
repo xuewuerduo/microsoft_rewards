@@ -15,7 +15,64 @@
 
 ---
 
-## v1.3.31 · 2026-12-11（脚本本体：假「新会话」清掉正在跑的那一轮 + 汇总分钟落后一档）
+## v1.3.32 · 2026-12-11（脚本本体：自动取一次 rewards 登录态 + 失败原因说清「缺什么」）
+
+> `microsoft-rewards.user.js` 1.3.31 → **1.3.32**。zy.py 不动（仍是 1.2.39）。
+
+### 一、背景
+
+1.3.30 修好了「302 被当成页面」，dehongliu 能拿到 347KB 的连签页了，但页里**有标签无数值** ——
+`Minutes_ProgressLabel` 在，`activitiesCompleted` 不在。同时 long 用同一份代码能读到 `0/30`。
+差异只能出在「登录态」，而 1.3.30 的日志只能说「像未登录页」，分不清是跳去登录页了、还是
+落地 rewards 但服务端给了未登录版本。
+
+### 二、如实回答「能不能自动获取 cookie」
+
+**能自动的部分（本来就有）**
+
+- `GM_cookie.list` 已经是全量读（`{}` + `{domain:bing.com}` + `{url:rewards.bing.com}` 合并去重），
+  HttpOnly 也拿得到；
+- `getCookieHeader()` 把它拼成 `Cookie` 头给后台请求；`cookie:false` 时直接用浏览器 jar，更完整。
+
+**这次补上的部分**
+
+| 位置 | 改动 |
+| --- | --- |
+| 新增 `API.cookieAudit()` | 只回答一件事：这些 cookie 里有没有 rewards 登录态。按语义挑（`auth/msa/msp/rpsec/wlssc/anon`），不写死名单 |
+| 新增 `EdgeStreak._warmOnce()` | 两条路都读不到页内分钟时，用 `cookie:false` 走 `rewards.bing.com/` → `/earn` 的 302 链，让服务端把 `_C_Auth` 之类 Set-Cookie 落进 jar；然后强制刷新 cookie 缓存、再读一次页面。**一天一次** |
+| `readServerMinutes()` | 拆出 `_fetchMinutes()`，改用 `xhrFull` 拿 `finalUrl`：「被跳到登录页」与「落地 rewards 但未登录」分开写；失败原因追加 `登录cookie：…（共 N 个）` |
+| `getCookieHeader()` | 会话判据从 4 个老名字（`MSPAuth/MSPProf/WLSSC/NAP`）改成同一条语义正则，不漏 `_C_Auth` |
+
+**不能自动的部分（必须说清）**
+
+refresh_token（`Config.token`）只能换 DAPI 的 `Bearer`，**换不出页面 cookie**；
+MSA 登录态只存在浏览器 profile 里。所以「热身」只有在 jar 里本来就存着 MSA 登录时才有效，
+否则任何脚本都变不出登录态 —— 只能人工在容器里登录一次（zy.py 的「已登录，账号匹配」
+是它自己导航校验的结果，不代表 rewards 站 cookie 完整）。
+
+### 三、下次看哪几行
+
+```
+🔑 Edge 连签：自动取 rewards 登录态（落地 https://rewards.bing.com/earn?section=streaks）—— cookie 38 → 41 个，登录 cookie：_C_Auth,RPSSecAuth,MSPAuth（本次新增 _C_Auth）
+📄 Edge 连签：连签页面读到服务端分钟 5/30（热身登录态后）（此后汇总按真值显示）
+```
+
+或（说明再热也没用，得人工登录）：
+
+```
+🟡 Edge 连签：自动取 rewards 登录态（落地 …）—— cookie 12 → 12 个，没有任何登录 cookie（这个 profile 在 rewards 站未登录，需人工登录一次）
+🟡 Edge 连签：读不到服务端分钟数，继续用估算 —— 真实cookie: 页面里没有分钟数据（347517 字符，有标签无数值，落地 https://rewards.bing.com/earn?section=streaks）；登录cookie：无（共 12 个）
+```
+
+### 四、验证
+
+- `/tmp/cookie_1332_test.js` **17 项**：cookieAudit 域名/语义过滤、GM_cookie 不可用不炸、
+  热身只 2 个请求且点名新增 `_C_Auth`、同一天只热一次、无登录 cookie 时 🟡 提示人工登录、
+  跳登录页与空响应区分、热身成功后 📄 带「热身登录态后」
+- `/tmp/edge_1331_test.js` 14 项、`/tmp/session_1331_test.js` 12 项仍全绿；`node --check` 通过
+
+---
+
 
 > `microsoft-rewards.user.js` 1.3.30 → **1.3.31**。zy.py 不动（仍是 1.2.39）。
 
