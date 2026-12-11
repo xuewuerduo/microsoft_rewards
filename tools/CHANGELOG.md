@@ -15,6 +15,57 @@
 
 ---
 
+## v1.2.40 · 2026-12-11（仅 zy.py：初始化模式改成「逐站点登录向导」）
+
+> `tools/zy.py` 1.2.39 → **1.2.40**。脚本本体不动（仍是 1.3.32）。
+
+### 一、背景
+
+「rewards 站读不到分钟真值」这条链已经查到根上：不是解析，是**那个 profile 在某个域没有会话**。
+但初始化模式以前只判断一件事 —— `rewards.bing.com/dashboard` 能不能打开：
+
+- dashboard 打开了就打印「✅ 已登录，账号匹配」，**后面每个域缺不缺会话完全不看**；
+- 于是出现「日志显示已登录，Edge 分钟却永远不涨」：分钟数是脚本按 DAPI 上报的，
+  但连签页 SSR 需要 `rewards.bing.com` 的会话才给真值，缺了就一直是「（估）」。
+
+用户要的也很直白：**先告诉我要登录哪些页面，然后一页一页打开让我登，全登完再关浏览器。**
+
+### 二、改了什么
+
+1. **站点清单** `LOGIN_SITES`（5 个）：`login.live.com` / `www.bing.com` /
+   `rewards.bing.com/earn` / `prod.rewardsplatform.microsoft.com` / `account.live.com`，
+   每站带一组「判据 cookie 名」和一句「人工通过标准」。
+   `MUID` 不当判据（没登录也有），只看它会把未登录误判成已登录。
+2. **先判后登**：浏览器一起来就按当前 cookie 出清单，日志直接告诉你哪几页已有会话、哪几页缺。
+   在线优先（CDP `Network.getCookies`，含 HttpOnly / 未落盘的），连不上 CDP 才回落读 profile。
+3. **逐页向导** `run_login_tour`：只开缺的那些页面，**过完一页再开下一页**；
+   每页最多等 `LOGIN_SITE_WAIT`（默认 300 秒），超时就跳下一页，最后用真实 cookie 统一复核
+   （把「超时但其实已登上」补记为通过）。
+4. **通过条件**：该页判据 cookie 命中 **且** 页面不在 `login.live.com` 这类登录页。
+   光有 cookie 但还停在登录页不算过。
+5. **账号串行**：多账号都缺会话时，先把第一个账号的页面全过完再轮到下一个
+   （两个窗口同时等只会互相抢操作）。
+6. **收尾**：新增 `BING_INIT_CLOSE`（默认 1）= 全部站点都过了才关浏览器 + 拆桌面；
+   有账号/站点没过时**一律不关**，方便继续补。`CLOSE_AFTER` 那行日志标注为历史项（不参与判断）。
+
+### 三、影响文件
+
+- `tools/zy.py`：新增 `LOGIN_SITES` / `LOGIN_SITE_WAIT` / `LOGIN_SITES_HINT` /
+  `INIT_CLOSE_BROWSER`、`_read_profile_cookies` / `_online_site_plan` / `_site_plan_with` /
+  `_site_plan_best` / `_log_site_plan` / `_site_probe` / `run_login_tour`；
+  改写 `run_account_init` 的 ③ 段与汇总表；`wait_login_done` 保留（正常模式仍在用）。
+- `README.md`：环境变量表加 `BING_INIT_CLOSE` / `LOGIN_SITE_WAIT`，初始化模式小节整段重写。
+- `tools/release-notes/v1.2.40-zy.md`。
+
+### 四、怎么验证
+
+- 回归 `zy_login_tour_test.py` **49 项全绿**（清单结构、按 url 判定、profile cookie 只读、
+  离线回落、在线优先、四类向导结局、收尾条件）。
+- 容器里跑一次：`BING_INIT_ACCOUNTS=all`，日志应先出「🧭 … 登录清单」再逐页 `▶️ [i/n]`；
+  全过之后看到 `🧹 BING_INIT_CLOSE=1 且全部过了`。
+
+---
+
 ## v1.3.32 · 2026-12-11（脚本本体：自动取一次 rewards 登录态 + 失败原因说清「缺什么」）
 
 > `microsoft-rewards.user.js` 1.3.31 → **1.3.32**。zy.py 不动（仍是 1.2.39）。

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.39   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.40   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.39"
+__version__ = "1.2.40"
 
 import os
 import re
@@ -285,8 +285,15 @@ logger = logging.getLogger()
 # 脚本内部参数（一般无需修改；可用朱雀任务级环境变量覆盖）
 CHROME_USER_DATA_BASE = os.getenv("ZHUQUE_CHROME_USER_DATA", "/data/profiles")
 STATE_FILE = os.getenv("ZHUQUE_STATE_FILE", "/app/data/chrome-browser-state.json")
-# 兼容旧配置读取；v1.1.7 起任务结束一律关闭浏览器，这个开关不再控制收尾
+# 历史兼容，**不参与任何判断**：v1.1.7 起任务收尾一律关闭浏览器（见 main() 的 finally），
+# 这个值只在启动日志里回显，留着是免得看日志的人以为它还能控制收尾。
 CLOSE_AFTER = True
+# 🧪 初始化模式（BING_INIT_ACCOUNTS）跑完之后的浏览器去留：
+#   1 / 不设 = 登录向导全部过完之后关掉浏览器 + 拆桌面（默认：登完就收工，cookie 已落盘不会丢）
+#   0       = 一直保持运行（想在 noVNC 里反复核对就设 0）
+# 只对初始化模式生效；有账号 / 站点没过时一律不关（关了还得重开重登）。
+# 正常签到流程不受这个值影响（那条路收尾本来就关）。
+INIT_CLOSE_BROWSER = str(os.getenv("BING_INIT_CLOSE", "1")).strip().lower() in ("1", "true", "yes", "on")
 RANDOM_DELAY = 0            # 任务开始时随机延迟上限秒数（0=不延迟）
 
 # ⏰ 运行时段（把「脚本猫」里的时间段配置搬到这里，没进时段就不启动浏览器，省资源）
@@ -5526,6 +5533,211 @@ def stop_desktop():
         _PLAN_HTTP_YIELDED = False
 
 
+# ==============================
+# 🧭 登录向导（BING_INIT_ACCOUNTS 默认的登录方式）
+#    为什么按站点来：Edge 分钟不涨 / 积分不结算，根因常常不是脚本，而是「某个域没登录」——
+#      · login.live.com 没有 MSA 会话 → 后面每个站都要重新登一次；
+#      · rewards.bing.com 没有 _RwBf → 连签页 SSR 给的是未登录版本（脚本 1.3.30 起能识别）；
+#      · www.bing.com 没有 SRCHUID/_EDGE_S → 搜索 / 阅读 / 连签全按未登录处理。
+#    以前初始化只判断「rewards dashboard 能不能打开」：登上了不等于每个域都有会话，
+#    于是出现「日志显示已登录，Edge 分钟却永远不涨」。这里每个域单独判、单独开、单独等。
+#    判据只认 cookie **名**（值在 Chrome 里是加密的，判断「有没有这个会话」名字就够）。
+# ==============================
+LOGIN_SITES = (
+    # key, 名称, 打开的页面, 判据 cookie（任一存在即算这站已登录）, 人工通过标准
+    ("msa", "微软账号登录", "https://login.live.com/",
+     ("ESTSAUTH", "ESTSAUTHPERSISTENT", "MSPAuth", "MSPProf", "RPSSecAuth", "WLSSC"),
+     "输入邮箱 → 密码 →（如有）短信 / 验证器验证"),
+    ("bing", "必应搜索", "https://www.bing.com/",
+     ("SRCHUID", "_EDGE_S", "NAP", "SRCHUSR"),
+     "右上角出现头像 / 账号按钮（不再显示「登录」）"),
+    ("rewards", "Rewards 积分页", "https://rewards.bing.com/earn",
+     ("_RwBf", "RwBf", "_C_Auth"),
+     "页面顶部有积分余额，且「分钟」连签卡带进度"),
+    ("dapi", "Rewards 接口域", "https://prod.rewardsplatform.microsoft.com/",
+     ("RPSSecAuth", "_C_Auth", "RwBf", "ESTSAUTH"),
+     "一般跟着上一页自动带过去；看到 JSON 或空白页就算过"),
+    ("account", "账号中心", "https://account.live.com/",
+     ("ESTSAUTH", "MSPAuth", "RPSSecAuth"),
+     "能看到头像和姓名"),
+)
+LOGIN_SITE_WAIT = int(get_env("LOGIN_SITE_WAIT", "300"))   # 每个页面最多等多久（秒）
+LOGIN_SITES_HINT = {s[0]: s[4] for s in LOGIN_SITES}        # key → 人工通过标准（向导里提示用）
+
+
+def _read_profile_cookies(user_dir):
+    """只读 profile 的 Cookies 库，返回 [(host_key, name)]；读不到返回 None。
+    不碰 value：Chrome 的 value 加密，判断「这个会话在不在」看名字就够。"""
+    cdb = os.path.join(user_dir, "Default", "Cookies")
+    if not os.path.exists(cdb):
+        return None
+    tmp = cdb + ".sitecheck"
+    try:
+        for ext in ("", "-wal", "-shm"):
+            src = cdb + ext
+            if os.path.exists(src):
+                shutil.copy2(src, tmp + ext)
+        con = sqlite3.connect(f"file:{tmp}?mode=ro", uri=True, timeout=3)
+        try:
+            rows = con.execute("select host_key, name from cookies").fetchall()
+            return [(str(h or ""), str(n or "")) for h, n in rows]
+        finally:
+            con.close()
+    except Exception:
+        return None
+    finally:
+        for ext in ("", "-wal", "-shm"):
+            try:
+                os.remove(tmp + ext)
+            except Exception:
+                pass
+
+
+def _online_site_plan(port):
+    """在线版站点判定（浏览器活着时最准：含 HttpOnly、含还没落盘的 cookie）。
+    cookie 按域存储，不导航也能读——getCookies(urls=[url]) 返回该域已有的全部 cookie。"""
+    try:
+        target = _find_page_target(port)
+        if not target:
+            return None
+        sess = _CdpSession(target["webSocketDebuggerUrl"])
+    except Exception:
+        return None
+    try:
+        return _site_plan_with(lambda url: _site_probe(sess, url))
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+def _site_plan_with(probe):
+    """用给定的 cookie 取数函数算出站点计划（在线 / 离线两种来源共用同一套判据）。"""
+    plan = []
+    for key, label, url, required, hint in LOGIN_SITES:
+        names = probe(url) or set()
+        hit = [n for n in required if n in names]
+        plan.append((key, label, url, required, bool(hit), hit))
+    return plan
+
+
+def _site_plan_best(port, user_dir):
+    """优先在线判定，连不上 CDP 再退回读 profile（离线）。"""
+    plan = _online_site_plan(port)
+    if plan:
+        return plan
+    rows = _read_profile_cookies(user_dir)
+    if rows is None:
+        return None
+    names = {n for _, n in rows}
+    return _site_plan_with(lambda url: names)
+
+
+def _log_site_plan(name, plan):
+    """把「需要登录哪些页面 / 哪些已经有了」打成一张小表（用户要的第一步就是这个）。"""
+    if not plan:
+        logger.warning(f"  🧭 {name} 读不到 profile 的 cookie（浏览器数据未生成？），无法预判站点")
+        return
+    miss = [p for p in plan if not p[4]]
+    logger.info(f"  🧭 {name} 登录清单（按 profile 现有 cookie 判定）：")
+    for key, label, url, required, ok, hit in plan:
+        logger.info(f"     {'✅' if ok else '❌'} {label:<14} "
+                    + (f"已有 {', '.join(hit[:3])}" if ok
+                       else f"缺 {' / '.join(required[:3])}"))
+    if miss:
+        logger.info(f"     → 要打开 {len(miss)} 个页面：{'、'.join(p[1] for p in miss)}")
+    else:
+        logger.info("     → 全部站点都已有会话，不需要打开任何页面")
+
+
+def _site_probe(sess, url):
+    """读浏览器访问 url 时会带的 cookie 名集合（就是服务端实际收到的那份）。"""
+    try:
+        res = sess.call("Network.getCookies", {"urls": [url]}, timeout=8)
+        return {str(c.get("name") or "") for c in (res.get("cookies") or [])}
+    except Exception:
+        return None
+
+
+def run_login_tour(it, misses, deadline=None):
+    """逐站登录向导：一个页面一个页面打开，等这一站登录成功再进下一站。
+
+    misses: [(key, label, url, required, ok, hit)]，只放还缺会话的站点。
+    deadline: 总截止时间戳（time.time()），到点就把剩下的页面跳过。
+    返回最后一次在线探测结果 {"ok":bool,"sites":[...]}。"""
+    name, port, user_dir = it["name"], it["port"], it["user_dir"]
+    email = it["acc"].get("email") or ""
+    logger.info("=" * 64)
+    logger.info(f"🧭 {name} 登录向导：{len(misses)} 个页面顺序处理（过完一个再开下一个）")
+    try:
+        target = _find_page_target(port)
+        if not target:
+            logger.warning(f"  ⚠️ {name} 没有可用的页面 target，跳过向导")
+            return {"ok": False, "sites": []}
+        sess = _CdpSession(target["webSocketDebuggerUrl"])
+    except Exception as e:
+        logger.warning(f"  ⚠️ {name} 连不上 CDP（{e}），跳过向导")
+        return {"ok": False, "sites": []}
+
+    results = []
+    try:
+        for idx, (key, label, url, required, _ok, _hit) in enumerate(misses, 1):
+            if deadline and time.time() >= deadline:
+                logger.warning(f"  ⏰ {name} 总等待时间用完，剩下 {len(misses) - idx + 1} 个页面不再处理")
+                break
+            logger.info(f"  ▶️ [{idx}/{len(misses)}] 打开「{label}」→ {url}")
+            logger.info(f"     在 {LUMEN_URL} 里操作（窗口标题带账号名），直到：{LOGIN_SITES_HINT[key]}"
+                        f"（本站最多等 {_fmt_dur(LOGIN_SITE_WAIT)}）")
+            try:
+                _goto(sess, url)
+            except Exception as e:
+                logger.warning(f"     ⚠️ 导航失败：{e}")
+
+            end = time.time() + LOGIN_SITE_WAIT
+            if deadline:
+                end = min(end, deadline)
+            passed = False
+            host, ncookie = "", 0
+            while time.time() < end:
+                time.sleep(2)
+                names = _site_probe(sess, url)
+                if names is None:
+                    continue
+                ncookie = len(names)
+                hit = [n for n in required if n in names]
+                st = _read_page_state(sess) or {}
+                host = st.get("host") or ""
+                if hit and not any(k in host for k in LOGIN_HOSTS):
+                    passed = True
+                    logger.info(f"     ✅ 「{label}」通过（命中 {', '.join(hit[:3])}）")
+                    break
+            if not passed:
+                logger.warning(f"     ⏭ 「{label}」超时未通过"
+                               f"（当前 host={host or '未知'}，cookie {ncookie} 个）"
+                               f"—— 先跳到下一个页面，最后再复核一次")
+            results.append({"key": key, "label": label, "ok": passed})
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+    # 收尾复核：用当前真实 cookie 再过一遍（用户在别处登录过 / 后面的页面顺手补齐的情况）
+    plan = _site_plan_best(port, user_dir) or []
+    ok_keys = {p[0] for p in plan if p[4]}
+    for r in results:
+        if not r["ok"] and r["key"] in ok_keys:
+            r["ok"] = True
+            logger.info(f"     ✅ 「{r['label']}」向导超时，但复核时会话已在（cookie 补齐）")
+    all_ok = bool(plan) and all(p[4] for p in plan)
+    logger.info("  🧭 " + (f"{name} 全部站点会话齐了"
+                          if all_ok else
+                          f"{name} 仍有站点没有会话："
+                          + "、".join(p[1] for p in plan if not p[4])))
+    return {"ok": all_ok, "sites": results}
+
+
 def wait_login_done(port: int, expected_email: str, timeout: int = None,
                     user_dir: str = None) -> dict:
     """等待用户通过 GUI 手动登录完成（轮询登录状态直到成功或超时）。
@@ -6370,6 +6582,9 @@ def run_account_init(sel, accounts) -> int:
     logger.info("=" * 64)
     logger.info("🧪 账号初始化模式（BING_INIT_ACCOUNTS）：只做准备，不跑签到")
     logger.info(f"   名单 = {', '.join(sel)}")
+    logger.info("   收尾 = " + ("全部站点过完后关闭浏览器 + 拆桌面（BING_INIT_CLOSE=1，默认）"
+                              if INIT_CLOSE_BROWSER else
+                              "浏览器一直保持运行（BING_INIT_CLOSE=0）"))
 
     # 收尾兜底清理（入口 finally 里关全部浏览器 + 拆桌面）必须让开，
     # 否则「保持运行」活不过 main() 返回的那一刻。
@@ -6465,41 +6680,64 @@ def run_account_init(sel, accounts) -> int:
             logger.info(f"  ✅ {res.get('reason')}")
         else:
             logger.warning(f"  ⚠️ {res.get('reason')}")
+        # 逐站点判断：dashboard 能打开 ≠ 每个域都有会话（Edge 分钟不涨就是这么来的）
+        try:
+            it["sites"] = _site_plan_best(port, user_dir)
+            _log_site_plan(name, it["sites"])
+        except Exception as e:
+            it["sites"] = None
+            logger.warning(f"  ⚠️ {name} 站点判定失败：{e}")
 
-    # ③ 未登录的账号：换 GUI 桌面，停下来等人登录（这是本模式的重点，不是告警了事）
-    pend = [it for it in items
-            if it["pid"] and not ((it["login"] or {}).get("ok")
-                                  and (it["login"] or {}).get("matched") is not False)]
-    if pend and not DESKTOP_ENABLE:
-        logger.warning("⚠️ DESKTOP_ENABLE=0：没有桌面可手动登录，以下账号保持未登录："
-                       + "、".join(it["name"] for it in pend))
-    elif pend:
-        logger.info(f"🖥️ {len(pend)} 个账号未登录，换桌面等待手动登录："
-                    + "、".join(it["name"] for it in pend))
-        for it in pend:
+    # ③ 登录向导：缺哪个域就开哪个页面，一个一个来；全部过完才收尾
+    pend = []
+    for it in items:
+        if not it["pid"]:
+            continue
+        miss = [p for p in (it.get("sites") or []) if not p[4]]
+        login_ok = (bool((it["login"] or {}).get("ok"))
+                    and (it["login"] or {}).get("matched") is not False)
+        if miss or not login_ok:
+            pend.append((it, miss))
+
+    if not pend:
+        logger.info("🧭 全部账号的站点会话都齐了，不打开任何登录页面")
+    elif not DESKTOP_ENABLE:
+        logger.warning("⚠️ DESKTOP_ENABLE=0：没有桌面可手动登录，以下账号保持现状："
+                       + "、".join(it["name"] for it, _ in pend))
+    else:
+        logger.info(f"🖥️ {len(pend)} 个账号要登录，切到桌面（noVNC）："
+                    + "、".join(f"{it['name']}（缺 {len(m)} 个页面）" for it, m in pend))
+        for it, _miss in pend:
             try:
                 close_browser(it["user_dir"], it["port"])
             except Exception as e:
                 logger.warning(f"  ⚠️ 关闭 {it['name']} 无头实例失败（继续）: {e}")
             time.sleep(1)
-        if start_multi_desktop_for_login([(it["name"], it["user_dir"], it["port"]) for it in pend]):
-            for it in pend:
+        if start_multi_desktop_for_login([(it["name"], it["user_dir"], it["port"]) for it, _ in pend]):
+            for it, _miss in pend:
                 threading.Thread(target=_gui_title_watch, args=(it["name"], it["port"]),
                                  name=f"title-{it['name']}", daemon=True).start()
             wait_sec = DESKTOP_LOGIN_WAIT if DESKTOP_LOGIN_WAIT > 0 else INIT_LOGIN_WAIT_DEFAULT
-
-            def _wait_one(it):
-                it["login"] = wait_login_done(it["port"], it["acc"].get("email") or "",
-                                              timeout=wait_sec, user_dir=it["user_dir"])
-
-            logger.info(f"⏳ 最多等待 {_fmt_dur(wait_sec)} 手动登录；登录成功的浏览器会保持运行")
-            ths = [threading.Thread(target=_wait_one, args=(it,), daemon=True) for it in pend]
-            for t in ths:
-                t.start()
-            for t in ths:
-                t.join()
+            deadline = time.time() + wait_sec
+            logger.info(f"⏳ 向导总上限 {_fmt_dur(wait_sec)}（每个页面最多 {_fmt_dur(LOGIN_SITE_WAIT)}）；"
+                        f"账号是一个一个来的，先别管另一个窗口")
+            # 串行：一次只引导一个账号，两个窗口同时等会互相抢操作
+            for it, miss in pend:
+                if miss:
+                    it["tour"] = run_login_tour(it, miss, deadline=deadline)
+                else:
+                    logger.info(f"🧭 {it['name']} 没有要补的页面（站点会话都在），只复核一次登录")
+                # 向导停了在最后一站（account.live.com 之类），复核要回 dashboard 才算准
+                it["login"] = check_login(it["port"], it["acc"].get("email") or "",
+                                          navigate=True, user_dir=it["user_dir"])
+                it["sites"] = _site_plan_best(it["port"], it["user_dir"])
+                if it["login"].get("ok") and it["login"].get("matched") is not False:
+                    logger.info(f"  ✅ {it['name']} 登录复核：{it['login'].get('reason')}")
+                else:
+                    logger.warning(f"  ⚠️ {it['name']} 登录复核：{it['login'].get('reason')}")
+                _log_site_plan(it["name"], it["sites"])
         else:
-            logger.warning("⚠️ 桌面拉起失败，无法等待手动登录；请检查 DESKTOP_ENABLE / 镜像桌面组件")
+            logger.warning("⚠️ 桌面拉起失败，无法进行登录向导；请检查 DESKTOP_ENABLE / 镜像桌面组件")
 
     # ④ 汇总
     logger.info("=" * 64)
@@ -6508,15 +6746,43 @@ def run_account_init(sel, accounts) -> int:
     for it in items:
         lg = it["login"] or {}
         logged = bool(lg.get("ok")) and lg.get("matched") is not False
-        ok = bool(it["pid"]) and bool(it["deploy"]) and logged
+        sites = it.get("sites") or []
+        miss_sites = [p[1] for p in sites if not p[4]]
+        site_ok = bool(sites) and not miss_sites
+        ok = bool(it["pid"]) and bool(it["deploy"]) and logged and site_ok
         all_ok = all_ok and ok
         detail = (f"✅ {lg.get('current_email') or it['acc'].get('email')}" if logged
                   else f"❌ {str(lg.get('reason') or ('浏览器未启动' if not it['pid'] else '未登录'))[:60]}")
+        site_txt = (f"✅ {len(sites)}/{len(sites)} 个站点" if site_ok
+                    else (f"❌ 缺 {'、'.join(miss_sites)}" if miss_sites else "— 未判定"))
         logger.info(f"   {it['name']:<12} CDP {it['port']:<5}"
                     f"浏览器{'✅' if it['pid'] else '❌'}"
                     f"  扩展/脚本{'✅' if it['deploy'] else '❌'}"
                     f"  登录 {detail}")
+        logger.info(f"   {'':<12} 站点 {site_txt}")
     logger.info("=" * 64)
+    if INIT_CLOSE_BROWSER and all_ok:
+        # 全部站点都过了才关：这时候 cookie 已经落盘，关掉再开会话还在；留着只是占资源。
+        _INIT_MODE_ACTIVE = False
+        logger.info("🧹 BING_INIT_CLOSE=1 且全部过了：关闭浏览器并拆除桌面...")
+        for it in items:
+            if not it.get("pid"):
+                continue
+            try:
+                close_browser(it["user_dir"], it["port"])
+                logger.info(f"   🛑 已关闭 {it['name']} 的浏览器（CDP {it['port']}）")
+            except Exception as e:
+                logger.warning(f"   ⚠️ 关闭 {it['name']} 浏览器失败（继续）: {e}")
+        try:
+            stop_desktop()
+        except Exception as e:
+            logger.warning(f"   ⚠️ 拆除桌面失败（继续）: {e}")
+        logger.info("ℹ️ 浏览器已关闭（本模式不会开始签到）。")
+        logger.info("ℹ️ 要正式跑任务：删掉环境变量 BING_INIT_ACCOUNTS 后重新启动任务。")
+        return 0 if all_ok else 1
+    if INIT_CLOSE_BROWSER:
+        logger.warning("⚠️ 还有账号/站点没过，浏览器先留着（关了还得重开重登）："
+                       "在 noVNC 里补完，或再跑一次初始化")
     logger.info("ℹ️ 浏览器保持运行（本模式不会开始签到）。")
     logger.info("ℹ️ 要正式跑任务：删掉环境变量 BING_INIT_ACCOUNTS 后重新启动任务。")
     return 0 if all_ok else 1
@@ -6549,7 +6815,9 @@ def main():
     logger.info(f"  RUN_WINDOW = {RUN_WINDOW or '不限制'}"
                 f"  RUN_DEADLINE = {RUN_DEADLINE or '取时段末点'}"
                 f"  RUN_MIN_SECONDS = {_fmt_dur(RUN_MIN_SECONDS)}")
-    logger.info(f"  CLOSE_AFTER = {CLOSE_AFTER}")
+    logger.info(f"  CLOSE_AFTER = {CLOSE_AFTER}（历史项，已不参与判断：任务收尾一律关浏览器）")
+    if _parse_init_accounts() is not None:
+        logger.info(f"  BING_INIT_CLOSE = {'1（初始化完关浏览器 + 拆桌面）' if INIT_CLOSE_BROWSER else '0（初始化完保持运行）'}")
     logger.info(f"  通知通道 = {NOTIFY_SOURCE}（渠道配置在朱雀面板）")
     logger.info(f"  CDP_BASE_PORT = {CDP_BASE_PORT}")
     logger.info(f"  HEADLESS_MODE = {HEADLESS_MODE}  DESKTOP_ENABLE = {DESKTOP_ENABLE}")
