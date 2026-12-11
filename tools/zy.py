@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.40   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.41   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.40"
+__version__ = "1.2.41"
 
 import os
 import re
@@ -5564,6 +5564,18 @@ LOGIN_SITES = (
 LOGIN_SITE_WAIT = int(get_env("LOGIN_SITE_WAIT", "300"))   # 每个页面最多等多久（秒）
 LOGIN_SITES_HINT = {s[0]: s[4] for s in LOGIN_SITES}        # key → 人工通过标准（向导里提示用）
 
+# ==============================
+# 🤖 静默补会话：把「人工只要登一页」变成真的
+#    MSA（login.live.com）一旦有会话，其余四个域的 cookie 是服务端在 302 链上
+#    自己 Set-Cookie 下发的（bing → rewards → dapi → account），**不需要任何人工操作**。
+#    以前向导会让人把 5 个页面全点一遍，其实只有第一页真的需要人。
+#    边界也说清：密码 / 短信码 / 验证器只能由人来（本项目不存密码），所以「自动」= 
+#    自动补 4 页、人工只登 1 页；profile 里连 MSA 会话都没有时，第一步无论如何都要人。
+# ==============================
+HYDRATE_ENABLE = str(os.getenv("BING_INIT_HYDRATE", "1")).strip().lower() in ("1", "true", "yes", "on")
+LOGIN_HYDRATE_WAIT = int(get_env("LOGIN_HYDRATE_WAIT", "15"))      # 每站静默等 cookie 的预算（秒）
+LOGIN_HYDRATE_ROUNDS = int(get_env("LOGIN_HYDRATE_ROUNDS", "2"))   # 补不齐时再走几轮 302 链
+
 
 def _read_profile_cookies(user_dir):
     """只读 profile 的 Cookies 库，返回 [(host_key, name)]；读不到返回 None。
@@ -5635,20 +5647,96 @@ def _site_plan_best(port, user_dir):
 
 
 def _log_site_plan(name, plan):
-    """把「需要登录哪些页面 / 哪些已经有了」打成一张小表（用户要的第一步就是这个）。"""
+    """把「需要登录哪些页面 / 哪些已经有了」打成一张小表（用户要的第一步就是这个）。
+    同时标出：哪些页面脚本能自动补（🤖），哪些必须人来登（👤）。"""
     if not plan:
         logger.warning(f"  🧭 {name} 读不到 profile 的 cookie（浏览器数据未生成？），无法预判站点")
         return
     miss = [p for p in plan if not p[4]]
+    msa_ok = any(p[0] == "msa" and p[4] for p in plan)
     logger.info(f"  🧭 {name} 登录清单（按 profile 现有 cookie 判定）：")
     for key, label, url, required, ok, hit in plan:
-        logger.info(f"     {'✅' if ok else '❌'} {label:<14} "
-                    + (f"已有 {', '.join(hit[:3])}" if ok
-                       else f"缺 {' / '.join(required[:3])}"))
+        if ok:
+            note = f"已有 {', '.join(hit[:3])}"
+        elif key == "msa" or not msa_ok:
+            note = f"缺 {' / '.join(required[:3])} 👤需要你登"
+        else:
+            note = f"缺 {' / '.join(required[:3])} 🤖可自动补"
+        logger.info(f"     {'✅' if ok else '❌'} {label:<14} {note}")
     if miss:
         logger.info(f"     → 要打开 {len(miss)} 个页面：{'、'.join(p[1] for p in miss)}")
+        human = [p for p in miss if p[0] == "msa" or not msa_ok]
+        auto = [p for p in miss if p not in human]
+        if auto and HYDRATE_ENABLE:
+            logger.info(f"     → 其中 {len(auto)} 个脚本自动补（MSA 已登录，服务端会自己下发 cookie）")
+        if human:
+            logger.info(f"     → 你要登的只有：{'、'.join(p[1] for p in human)}")
+        elif HYDRATE_ENABLE:
+            logger.info("     → 不用你操作，脚本无头自动补完")
     else:
         logger.info("     → 全部站点都已有会话，不需要打开任何页面")
+
+
+def _hydrate_one(sess, url, required, budget=None):
+    """静默访问一次 url，等 cookie 自己下发。返回 (ok, hit, host, ncookie)。
+    判定与人工向导一致：判据 cookie 命中 **且** 页面不在登录域（否则只是「带着半份 cookie
+    又跳回登录页」，那不算过）。"""
+    budget = LOGIN_HYDRATE_WAIT if budget is None else budget
+    _goto(sess, url)
+    end = time.time() + max(1, budget)
+    host, ncookie, hit = "", 0, []
+    while time.time() < end:
+        time.sleep(1)
+        names = _site_probe(sess, url)
+        if names is None:
+            continue
+        ncookie = len(names)
+        hit = [n for n in required if n in names]
+        host = (_read_page_state(sess) or {}).get("host") or ""
+        if hit and not any(k in host for k in LOGIN_HOSTS):
+            return True, hit, host, ncookie
+    return False, hit, host, ncookie
+
+
+def _hydrate_sites(sess, name, sites, deadline=None):
+    """无头把「不用人登」的站点补上：按顺序访问，每站等 cookie 落地。
+    返回**仍然缺**的站点列表（补上的就不再让人点）。"""
+    left = list(sites)
+    if not left:
+        return left
+    if not HYDRATE_ENABLE:
+        logger.info(f"  🤖 {name} 静默补会话已关闭（BING_INIT_HYDRATE=0），这些页面仍要人工登")
+        return left
+    if any(p[0] == "msa" for p in left):
+        # MSA 都没会话时，访问别的域也只会被弹回登录页，纯浪费时间和请求
+        return left
+    logger.info(f"  🤖 {name} 静默补会话：{len(left)} 个页面由服务端自己下发 cookie"
+                f"（每站等 {_fmt_dur(LOGIN_HYDRATE_WAIT)}，最多 {max(1, LOGIN_HYDRATE_ROUNDS)} 轮）")
+    done = set()
+    for rnd in range(1, max(1, LOGIN_HYDRATE_ROUNDS) + 1):
+        for key, label, url, required, _ok, _hit in left:
+            if deadline and time.time() >= deadline:
+                logger.info(f"     ⏰ 总等待时间用完，静默补会话停止（还剩 "
+                            f"{len([p for p in left if p[0] not in done])} 个）")
+                return [p for p in left if p[0] not in done]
+            good, hit, host, n = _hydrate_one(sess, url, required)
+            if good:
+                done.add(key)
+                logger.info(f"     ✅ 「{label}」自动补齐（命中 {', '.join(hit[:3])}，共 {n} 个 cookie）")
+            else:
+                logger.info(f"     🟡 第 {rnd} 轮「{label}」还没拿到"
+                            f"（host={host or '未知'}，{n} 个 cookie）")
+        left = [p for p in left if p[0] not in done]
+        if not left:
+            logger.info(f"  🤖 {name} 静默补会话完成：{len(sites)} 个页面全部自动补齐")
+            return []
+        if deadline and time.time() >= deadline:
+            break
+        if rnd < max(1, LOGIN_HYDRATE_ROUNDS):
+            logger.info(f"     ↻ 还剩 {len(left)} 个，再走一轮 302 链"
+                        f"（{'、'.join(p[1] for p in left)}）")
+    logger.info(f"  🤖 {name} 静默补会话结束，仍有 {len(left)} 个要人工：{'、'.join(p[1] for p in left)}")
+    return left
 
 
 def _site_probe(sess, url):
@@ -5661,7 +5749,7 @@ def _site_probe(sess, url):
 
 
 def run_login_tour(it, misses, deadline=None):
-    """逐站登录向导：一个页面一个页面打开，等这一站登录成功再进下一站。
+    """逐站登录向导：能自动补的不打扰人，只有必须人登的那一页才停下来等。
 
     misses: [(key, label, url, required, ok, hit)]，只放还缺会话的站点。
     deadline: 总截止时间戳（time.time()），到点就把剩下的页面跳过。
@@ -5669,7 +5757,7 @@ def run_login_tour(it, misses, deadline=None):
     name, port, user_dir = it["name"], it["port"], it["user_dir"]
     email = it["acc"].get("email") or ""
     logger.info("=" * 64)
-    logger.info(f"🧭 {name} 登录向导：{len(misses)} 个页面顺序处理（过完一个再开下一个）")
+    logger.info(f"🧭 {name} 登录向导：{len(misses)} 个页面待处理（能自动补的不打扰你）")
     try:
         target = _find_page_target(port)
         if not target:
@@ -5681,12 +5769,25 @@ def run_login_tour(it, misses, deadline=None):
         return {"ok": False, "sites": []}
 
     results = []
+    total = len(misses)
+    pending = list(misses)
     try:
-        for idx, (key, label, url, required, _ok, _hit) in enumerate(misses, 1):
+        # ① 先静默补一轮：MSA 已在会话时，其余域的服务端会自己下发 cookie —— 人不用点
+        if pending and not any(p[0] == "msa" for p in pending):
+            before = list(pending)
+            pending = _hydrate_sites(sess, name, pending, deadline)
+            gone = {p[0] for p in before} - {p[0] for p in pending}
+            results += [{"key": p[0], "label": p[1], "ok": True} for p in before if p[0] in gone]
+
+        # ② 剩下的是真的得人来（最典型：login.live.com 输入密码 / 短信码）
+        asked = 0
+        while pending:
             if deadline and time.time() >= deadline:
-                logger.warning(f"  ⏰ {name} 总等待时间用完，剩下 {len(misses) - idx + 1} 个页面不再处理")
+                logger.warning(f"  ⏰ {name} 总等待时间用完，剩下 {len(pending)} 个页面不再处理")
                 break
-            logger.info(f"  ▶️ [{idx}/{len(misses)}] 打开「{label}」→ {url}")
+            key, label, url, required = pending[0][:4]
+            asked += 1
+            logger.info(f"  ▶️ [{asked}/{total}] 打开「{label}」→ {url}")
             logger.info(f"     在 {LUMEN_URL} 里操作（窗口标题带账号名），直到：{LOGIN_SITES_HINT[key]}"
                         f"（本站最多等 {_fmt_dur(LOGIN_SITE_WAIT)}）")
             try:
@@ -5717,6 +5818,23 @@ def run_login_tour(it, misses, deadline=None):
                                f"（当前 host={host or '未知'}，cookie {ncookie} 个）"
                                f"—— 先跳到下一个页面，最后再复核一次")
             results.append({"key": key, "label": label, "ok": passed})
+            pending = pending[1:]
+            # ③ 人只登了这一页的话，紧接着把剩下几页自动补掉（以前要人一页页点，纯浪费）
+            if key == "msa" and passed and pending:
+                before = list(pending)
+                pending = _hydrate_sites(sess, name, pending, deadline)
+                left = {p[0] for p in pending}
+                fixed = [p for p in before if p[0] not in left]
+                if fixed:
+                    results += [{"key": p[0], "label": p[1], "ok": True} for p in fixed]
+                    logger.info(f"     🤖 登录完成后，其余 {len(fixed)} 个页面已自动补齐"
+                                f"（{'、'.join(p[1] for p in fixed)}，不用你操作）")
+            # ④ 顺手提醒「保持登录」：没这个 cookie，浏览器重建后还得再登一次
+            if key == "msa" and passed:
+                live = _site_probe(sess, "https://login.live.com/") or set()
+                if live and "ESTSAUTHPERSISTENT" not in live:
+                    logger.info("     💡 没看到 ESTSAUTHPERSISTENT：登录时没勾「保持登录」，"
+                                "下次浏览器重建还要再登一次（建议勾上）")
     finally:
         try:
             sess.close()
@@ -6687,6 +6805,22 @@ def run_account_init(sel, accounts) -> int:
         except Exception as e:
             it["sites"] = None
             logger.warning(f"  ⚠️ {name} 站点判定失败：{e}")
+        # ②b 静默补会话：MSA 已在、别的域缺 → 无头就能让服务端自己下发，连桌面都不必切
+        miss_now = [p for p in (it.get("sites") or []) if not p[4]]
+        if miss_now and HYDRATE_ENABLE and not any(p[0] == "msa" for p in miss_now):
+            try:
+                target = _find_page_target(port)
+                if target:
+                    hsess = _CdpSession(target["webSocketDebuggerUrl"])
+                    try:
+                        left = _hydrate_sites(hsess, name, miss_now)
+                    finally:
+                        hsess.close()
+                    if len(left) < len(miss_now):
+                        it["sites"] = _site_plan_best(port, user_dir) or it["sites"]
+                        _log_site_plan(name, it["sites"])
+            except Exception as e:
+                logger.warning(f"  ⚠️ {name} 静默补会话异常：{e}")
 
     # ③ 登录向导：缺哪个域就开哪个页面，一个一个来；全部过完才收尾
     pend = []
@@ -6818,6 +6952,8 @@ def main():
     logger.info(f"  CLOSE_AFTER = {CLOSE_AFTER}（历史项，已不参与判断：任务收尾一律关浏览器）")
     if _parse_init_accounts() is not None:
         logger.info(f"  BING_INIT_CLOSE = {'1（初始化完关浏览器 + 拆桌面）' if INIT_CLOSE_BROWSER else '0（初始化完保持运行）'}")
+        logger.info(f"  BING_INIT_HYDRATE = {'1（其余站点无头自动补，人工最多只登 1 页）' if HYDRATE_ENABLE else '0（每个页面都要人登）'}"
+                    f"  每站等 {_fmt_dur(LOGIN_HYDRATE_WAIT)} × {max(1, LOGIN_HYDRATE_ROUNDS)} 轮")
     logger.info(f"  通知通道 = {NOTIFY_SOURCE}（渠道配置在朱雀面板）")
     logger.info(f"  CDP_BASE_PORT = {CDP_BASE_PORT}")
     logger.info(f"  HEADLESS_MODE = {HEADLESS_MODE}  DESKTOP_ENABLE = {DESKTOP_ENABLE}")
