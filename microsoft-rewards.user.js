@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.30
+// @version      1.3.31
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -8682,7 +8682,10 @@ const __scBgKeepAlive = (function() {
                 Utils.log("📄", `Edge 连签：连签页面读到服务端分钟 ${got.cur}/${got.max}（此后汇总按真值显示）`);
                 return;
             }
-            if (sameDay && !prev.ok && prev.why === why) return;
+            /* 去重只按「原因类别」：原文里带页面字符数，每读一次都不一样，
+               直接比原文等于永不命中 —— 12-11 dehongliu 一天刷了 5 条同样的失败。 */
+            const norm = (t) => String(t || "").replace(/\d+/g, "#");
+            if (sameDay && !prev.ok && norm(prev.why) === norm(why)) return;
             try { GM_setValue("Config.edgePageDiag", { date: today, ok: false, why }); } catch (_) {}
             Utils.log("🟡", `Edge 连签：读不到服务端分钟数，继续用估算 —— ${why}`);
         },
@@ -9003,6 +9006,19 @@ const __scBgKeepAlive = (function() {
             st.jitterMs = this.rollJitter(Math.max(1, st.intervalMin) * 60 * 1000);
             /* 当场把估算版分钟同步到最新 count，别等 2~4 秒后的 profile 回读（v1.3.29） */
             this.refreshEstimate(st);
+            /* 手里是真值时，真值是在**上报之前**读的（step 开头那次页面回读），
+               所以每报成功一次，汇总必然落后一档 —— 12-11 long 11:47:18 日志写
+               「累计约 10 分钟」，11:47:36 的汇总却还是 5/30。
+               报成功（code 0 且非判重）说明服务端确实记了这一次，就地推一档；
+               下一次 step 开头的页面回读会再校正回来（低了就低回去，不会只涨不跌）。 */
+            if (!dup && st.serverEst === false) {
+                const per = Math.max(1, Number(st.intervalMin) || 5);
+                const cap = Math.max(1, Math.min(EDGE.TARGET_MINUTES,
+                    Number(st.serverMax) || EDGE.TARGET_MINUTES));
+                st.serverMin = Math.min(cap, (Number(st.serverMin) || 0) + per);
+                /* 真值刚被自己推过一档，顺带把「别用估算盖掉它」的窗口续上 */
+                st.serverAt = Date.now();
+            }
             this.save(st);
             const minsNow = Math.min(EDGE.TARGET_MINUTES, st.count * Math.max(1, st.intervalMin));
             const gapMs = prevLast ? (now - prevLast) : 0;
@@ -9131,7 +9147,10 @@ const __scBgKeepAlive = (function() {
                     known: !est && (Number(st.serverMax) > 0 || done),
                     est
                 },
-                text: `${curMin}/${maxMin} 分钟${!est ? "" : (curMin >= maxMin ? "（估，待服务端确认）" : "（估）")}`
+                /* 差满却未完成 = 账实不符，必须标出来，否则又变成「30/30 却 ⏳」的自相矛盾 */
+                text: `${curMin}/${maxMin} 分钟${curMin >= maxMin && !done
+                    ? (est ? "（估，待服务端确认）" : "（待服务端确认）")
+                    : (est ? "（估）" : "")}`
             };
         }
     };
@@ -11879,7 +11898,12 @@ const __scBgKeepAlive = (function() {
        清了会让脚本把已经做完的任务再做一遍。 */
     const RUNTIME_KEYS = [
         "Config.runState", "Config.runLock", "Config.cronClaim",
-        "Config.heartbeatAt", "Config.idleWakeLogAt", "Config.windowOpenAt",
+        /* ⚠ Config.heartbeatAt 不在这里（v1.3.31）：它是「上一次唤醒是什么时候」的
+           唯一凭据，跨天/新会话清理一旦把它抹掉，下一次唤醒只剩 cronLastRun
+           （可能是昨天的收工时间）可算间隔，于是每一轮都被判成「离开超过 90 分钟」。
+           12-11 11:30 dehongliu 就是这么被误判的：清掉了当时正在跑的那一轮的锁，
+           11:18 那轮变孤儿，11:32 又从头开一轮（重复签到、Edge 计数从 1/6 重来）。 */
+        "Config.idleWakeLogAt", "Config.windowOpenAt",
         "Config.searchGap", "Config.searchLast",
         "Config.restrictedTimes", "Config.lastSearchProgress", "Config.searchAutoReset",
         "Config.dpl", "Config.actionDpl", "Config.nextAction", "Config.nextActionScanAt",
@@ -12407,6 +12431,17 @@ const __scBgKeepAlive = (function() {
             return last > 0 && (now - last) > RUN_HEARTBEAT_STALE;
         },
 
+        /* deadOwner 的反向判据（v1.3.31）：上一轮的心跳还在 90 秒内刷过 → 它活得好好的。
+           只要它有活气，「离开时间很久」这条判据就不能信 —— 那个「很久」很可能
+           只是心跳标记被清理掉后，退回 cronLastRun（昨天的收工时间）算出来的假空档。
+           12-11 11:30 dehongliu 正是这样被判成新会话，把还在跑的那一轮清成了孤儿。 */
+        liveOwner(now = Date.now()) {
+            const s = this.getState();
+            if (!s || s.phase !== "running") return false;
+            const last = Math.max(Number(s.at) || 0, Number(s.aliveAt) || 0);
+            return last > 0 && (now - last) <= RUN_HEARTBEAT_STALE;
+        },
+
         /* 实测一次「记录里那一轮还活着吗」：等两个心跳周期，看 runAlive 有没有涨。
            活着 → 让路；没涨 → 那个上下文已经没了（停用脚本 / 标签页被回收），
            记录作废，本次直接开跑。比只看时间戳可靠：时间戳可能是几秒前刚写的。 */
@@ -12462,7 +12497,10 @@ const __scBgKeepAlive = (function() {
             const prevBoot = Number(GM_getValue("Config.bootId", 0)) || 0;
             const prevAt = Math.max(Number(GM_getValue("Config.heartbeatAt", 0)) || 0, this.lastRun());
             const gapMs = prevAt > 0 ? (now - prevAt) : 0;
-            const offlineLong = gapMs > resumeGapMs();
+            /* 「离开很久」必须再排除一种情况：上一轮的心跳还是热的。
+               否则心跳标记一丢，间隔就退化成「距上一轮收工」，跨夜必然判成新会话。 */
+            const ownerAlive = this.liveOwner(now);
+            const offlineLong = gapMs > resumeGapMs() && !ownerAlive;
             const bootChanged = boot > 0 && prevBoot > 0 && boot !== prevBoot;
             /* 不是 cron 叫醒的：脚本刚被启用、或被重新加载，等价于新会话 */
             const offGrid = this.wakeIsOffGrid(now);
@@ -12482,7 +12520,6 @@ const __scBgKeepAlive = (function() {
                 this.resetRoundState(`检测到新的会话（${why}），已清除上一段的运行锁与缓存，本轮从头开始`);
             }
             if (boot > 0) GM_setValue("Config.bootId", boot);
-            GM_setValue("Config.heartbeatAt", now);
 
             /* ①b 跨天：昨天留下的运行痕迹同样作废（今日进度有各自的 date 字段，不受影响） */
             const prevDay = Number(GM_getValue("Config.lastSeenDay", 0)) || 0;
@@ -12492,6 +12529,10 @@ const __scBgKeepAlive = (function() {
                 try { GM_setValue("Config.stoppedLogAt", 0); } catch (_) {}
             }
             GM_setValue("Config.lastSeenDay", todayNum);
+            /* 心跳标记放在**所有清理之后**写（v1.3.31）：以前写在跨天清理之前，
+               于是每次跨天的第一次唤醒都会「写完就被删」，下一次唤醒只剩
+               cronLastRun（昨天）可算间隔 → 误判成「离开超过 90 分钟」。 */
+            GM_setValue("Config.heartbeatAt", now);
 
             /* ② 回收确实死掉的轮次，清掉超时未开始的认领与孤儿锁 */
             try { this.reapDeadRound(now); } catch (_) {}
