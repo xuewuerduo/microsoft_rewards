@@ -9,7 +9,7 @@
 
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
-| 脚本 `microsoft-rewards.user.js` | **1.3.34** | 第 4 行 `// @version` |
+| 脚本 `microsoft-rewards.user.js` | **1.3.35** | 第 4 行 `// @version` |
 | 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.43 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.34
+// @version      1.3.35
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -8698,8 +8698,17 @@ const __scBgKeepAlive = (function() {
             const got = this.parseMinutes(s);
             if (got) { this._minutesDiag(true, "", got, note); return got; }
             const plain = s.replace(/\\"/g, '"');
+            /* 把「标签几个、activitiesCompleted 几个」一起写进原因（v1.3.35）：
+               · 标签有、completed 0 个 → 服务端确实没给这条连签的数据（账号侧没这个活动块），
+                 解析怎么写都拿不到，别在正则上瞎改；
+               · 两个都有 → 只是位置变了，说明该修锚点（已经加了 ±400 的近似窗口）。
+               12-12 dehongliu 的 345281 字符页面只打了「有标签无数值」，分不出是哪一种。 */
+            const nLab = (plain.match(/"activitiesLabel":"Minutes_ProgressLabel"/g) || []).length;
+            const nCmp = (plain.match(/"activitiesCompleted":/g) || []).length;
+            const nTot = (plain.match(/"activitiesTotal":/g) || []).length;
             why.push(`${t.tag}: 页面里没有分钟数据（${s.length} 字符`
                 + (/Minutes_ProgressLabel/.test(plain) ? "，有标签无数值" : "")
+                + `，标签×${nLab} completed×${nCmp} total×${nTot}`
                 + `，落地 ${land || "未知"}）`);
             return null;
         },
@@ -8762,18 +8771,21 @@ const __scBgKeepAlive = (function() {
             const re = /"activitiesLabel":"Minutes_ProgressLabel"/g;
             let m;
             while ((m = re.exec(clean))) {
+                /* ① 老结构：标签就在它自己那条 `{"streak":{` 里（实测只隔几十字符）。
+                   窗口从 1200 收到 300（v1.3.35）——以前 1200 会把 900 字符外
+                   另一条连签（搜索 / 每日活动）的 completed/total 当成 Edge 的。
+                   `open < 0` 也不能直接跳过：结构变体的页面根本没有这个前缀，
+                   跳过就等于永远读不到（12-12 打桩：② 号用例返回 null 才发现）。 */
                 const open = clean.lastIndexOf('{"streak":{', m.index);
-                if (open < 0 || m.index - open > 1200) continue;   /* 只是 i18n 词条，不是数据 */
-                const seg = clean.slice(open, open + 1200);
-                const c = seg.match(/"activitiesCompleted":(\d+)/);
-                const t = seg.match(/"activitiesTotal":(\d+)/);
-                if (!c || !t) continue;
-                const cur = Number(c[1]);
-                const max = Number(t[1]);
-                if (Number.isFinite(cur) && Number.isFinite(max) && max > 0
-                    && cur >= 0 && cur <= 24 * 60) {
-                    return { cur: Math.min(cur, max), max };
+                if (open >= 0 && m.index - open <= 300) {
+                    const got = this._pickMinutes(clean.slice(open, m.index + 150));
+                    if (got) return got;
                 }
+                /* ② 结构变体：不要求前缀，以标签为圆心取「前 300 / 后 150」找这一对数字。
+                   前后不对称是因为实测两种结构里 completed 都在标签之前、total 在之后；
+                   窗口压小是为了不抢旁边那条连签的数。 */
+                const got2 = this._pickMinutes(clean.slice(Math.max(0, m.index - 300), m.index + 150));
+                if (got2) return got2;
             }
             /* 兜底：SSR 里已经把「分钟: 25/30」当文本渲染出来了 */
             const m2 = clean.match(/(?:分钟|Minutes)\s*[:：]\s*(\d+)\s*\/\s*(\d+)/);
@@ -8783,6 +8795,19 @@ const __scBgKeepAlive = (function() {
                 if (max > 0 && cur >= 0 && cur <= 24 * 60) return { cur: Math.min(cur, max), max };
             }
             return null;
+        },
+
+        /* 从一段 HTML 里取一对「已完成 / 总数」，取不到或数值不合理返回 null。
+           单拎出来是为了让 parseMinutes 的两条锚点共用同一套数值校验。 */
+        _pickMinutes(seg) {
+            const c = String(seg || "").match(/"activitiesCompleted":(\d+)/);
+            const t = String(seg || "").match(/"activitiesTotal":(\d+)/);
+            if (!c || !t) return null;
+            const cur = Number(c[1]);
+            const max = Number(t[1]);
+            if (!Number.isFinite(cur) || !Number.isFinite(max) || max <= 0) return null;
+            if (cur < 0 || cur > 24 * 60) return null;
+            return { cur: Math.min(cur, max), max };
         },
 
         /* 真值读取的诊断：一天一条，原因变了再补一条。
