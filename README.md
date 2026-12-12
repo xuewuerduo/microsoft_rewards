@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.3.32** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.41 | 第 3 行 `# @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.42 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
 
@@ -183,6 +183,8 @@
 | `LOGIN_SITE_WAIT` | `300` | 登录向导里**每个需要人登的页面**最多等多久（秒）。超时就跳过这页、进下一页，最后统一复核 |
 | `LOGIN_HYDRATE_WAIT` | `15` | 静默补会话时**每站**等 cookie 的预算（秒） |
 | `LOGIN_HYDRATE_ROUNDS` | `2` | 静默补不齐时再走几轮 302 链（次） |
+| `LOGIN_DAPI_HYDRATE_WAIT` | `30` | 只对「Rewards 会话（Edge 分钟）」这一站的静默等待（秒）。它要打开 rewards 的 SPA 页、等前端真去调一次接口，服务端才下发 `_C_Auth`，15 秒经常差一点 |
+| `LOGIN_DAPI_TOUR_WAIT` | `90` | 同一站交回人工时的等待（秒）。页面出来就有 cookie，出不来就是真没登录，不必让人干等 5 分钟 |
 
 ### 任务开关（`BING_TASKS`，zy.py v1.2.37 / 脚本 v1.3.19 起）
 
@@ -244,8 +246,8 @@ Edge 分钟不涨、积分不结算，常见根因就是某个域没登录 —�
 | --- | --- | --- | --- |
 | 微软账号登录 | `login.live.com` | `ESTSAUTH` / `MSPAuth` / `RPSSecAuth` | 输邮箱 → 密码 →（如有）验证码 |
 | 必应搜索 | `www.bing.com` | `SRCHUID` / `_EDGE_S` / `NAP` | 右上角出现头像，不再显示「登录」 |
-| Rewards 积分页 | `rewards.bing.com/earn` | `_RwBf` / `_C_Auth` | 顶部有积分余额、分钟连签卡有进度 |
-| Rewards 接口域 | `prod.rewardsplatform.microsoft.com` | `RPSSecAuth` / `_C_Auth` | 通常上一页顺带完成，看到 JSON 就算过 |
+| Rewards 积分页 | `rewards.bing.com/earn` | `_RwBf` / `RwBf` / `_C_Auth` | 顶部有积分余额、分钟连签卡有进度 |
+| Rewards 会话（Edge 分钟） | `rewards.bing.com/earn?section=streaks` | `_C_Auth` / `RwBf` | 页面出积分余额和「Edge」连签卡（不是 404 / 空白）。**缺它 = Edge 分钟真值读不到** |
 | 账号中心 | `account.live.com` | `ESTSAUTH` / `MSPAuth` | 能看到头像和姓名 |
 
 `MUID` **不算**登录判据（没登录也有），只看它会把「未登录」误判成已登录。
@@ -290,7 +292,11 @@ Edge 分钟不涨、积分不结算，常见根因就是某个域没登录 —�
   初始化全程无头完成，连桌面都不用切。关掉自动补（`BING_INIT_HYDRATE=0`）就退回「5 页全手动」。
 - **一个账号一个账号来**：多个账号都缺会话时，先把第一个账号过完再轮到下一个（两个窗口同时等只会互相抢操作）。
 - **自动补不动才交回人工**：每站 `LOGIN_HYDRATE_WAIT`（默认 15 秒）× `LOGIN_HYDRATE_ROUNDS`（默认 2 轮），
-  还不行就打开那一页等你操作。所以「补不齐」只是慢一点，不会把该登的页漏掉。
+  「Rewards 会话」那一站给 30 秒（要等页面前端跑起来），还不行就打开那一页等你操作。
+  所以「补不齐」只是慢一点，不会把该登的页漏掉。
+- **「Rewards 会话（Edge 分钟）」这一项要红得起作用**：它判 `_C_Auth` / `RwBf`，缺了就连签页 SSR 只给未登录版本，
+  Edge 分钟真值读不到、只能按「次数×5」估算，报满也不结算。它红 = 该去 `rewards.bing.com/earn` 登录一次，
+  不是误报。打开的就是这一页，别再去 `prod.rewardsplatform.microsoft.com`（根路径 404，永远补不出来）。
 - **判据是「cookie 命中 + 页面不在登录页」**：只命中 cookie 但页面还停在 `login.live.com`，仍算没过（自动补用的是同一套判据）。
 - **全部过了才关浏览器**（`BING_INIT_CLOSE` 默认 1）：cookie 已落盘，关掉重开还在。有账号/站点没过时**不关**，方便你继续补。
 - 想让浏览器一直留着核对：`BING_INIT_CLOSE=0`。
@@ -649,7 +655,8 @@ v1.3.16 起**不再退回按目录名取词**：没有邮箱就不带参数（�
 | `✅ 「站点」自动补齐（命中 …）` | 这一站已补齐，不会再打开让你点 |
 | `▶️ [i/n] 打开「站点」→ url` | 登录向导正在等你操作这一页（正常只会是 `login.live.com`） |
 | `💡 没看到 ESTSAUTHPERSISTENT` | 登录时没勾「保持登录」，浏览器重建后还要再登一次 |
-| `⏭ 「站点」超时未通过` | 这页等满 `LOGIN_SITE_WAIT` 没过，先跳下一页，最后复核 |
+| `⏭ 「站点」超时未通过` | 这页等满 `LOGIN_SITE_WAIT` 没过，先跳下一页，最后复核（「Rewards 会话」那页只等 `LOGIN_DAPI_TOUR_WAIT`，默认 90 秒） |
+| `❌ Rewards 会话（Edge 分钟）` | 缺 `_C_Auth`/`RwBf` → Edge 分钟真值读不到。**这一项红是真问题，不是误报** |
 | `🧹 BING_INIT_CLOSE=1 且全部过了` | 站点全齐，关浏览器 + 拆桌面 |
 
 ---

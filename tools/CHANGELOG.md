@@ -15,6 +15,87 @@
 
 ---
 
+## v1.2.42 · 2026-12-12（仅 zy.py：Rewards 会话那一项改打开 rewards 页，修「永远补不上 + Edge 分钟读不到」）
+
+> `tools/zy.py` 1.2.41 → **1.2.42**。脚本本体不动（仍是 1.3.32）。
+
+### 一、现象
+
+`BING_INIT_ACCOUNTS=dehongliu` 跑一次初始化，固定这么收场：
+
+```
+❌ Rewards 接口域    缺 RPSSecAuth / _C_Auth / RwBf 🤖可自动补
+🤖 第 1 轮「Rewards 接口域」还没拿到（host=prod.rewardsplatform.microsoft.com，2 个 cookie）
+🤖 第 2 轮「Rewards 接口域」还没拿到（同上）
+▶️ 打开「Rewards 接口域」→ https://prod.rewardsplatform.microsoft.com/
+⏭ 「Rewards 接口域」超时未通过（当前 host=prod.rewardsplatform.microsoft.com，cookie 2 个）   ← 卡满 5 分钟
+📋 站点 ❌ 缺 Rewards 接口域
+⚠️ 还有账号/站点没过，浏览器先留着
+[MAIN] Process exited with code 1
+```
+
+三个连带后果：**退出码 1**（面板标红）、`BING_INIT_CLOSE=1` 不生效（浏览器 + noVNC 桌面一直开着）、
+整个初始化**每次白等 5 分钟**。同一时间脚本侧一直报 `🟡 Edge 连签：读不到服务端分钟数，继续用估算`。
+
+### 二、根因
+
+清单里这一项（`LOGIN_SITES` 的 `dapi`）打开的是 `https://prod.rewardsplatform.microsoft.com/` 的**根路径**，
+那是 **404**，页面上没有任何前端 JS 去调 dapi 接口，服务端自然不会 `Set-Cookie` 下发 `_C_Auth` / `RwBf`。
+所以静默补两轮、人工等 5 分钟，结果都一样：永远只有 2 个 cookie。
+
+而真正下发这几个 cookie 的是 **`rewards.bing.com/earn`** 本身——页面跑起来、前端调一次接口才有。
+偏偏这一页在清单里叫 `rewards`，判据只要 `_RwBf`（弱标识），一贯判 ✅，于是**从来没被真正打开过一次**。
+
+**判据本身没错，地址写错了。** 缺 `_C_Auth`/`RwBf` 的后果是实打实的：连签页 SSR 只给未登录版本，
+`"activitiesLabel":"Minutes_ProgressLabel"` 的 `activitiesCompleted` 读不到，Edge 分钟只能按「次数×5」估算，
+报满 30/30 也不结算（脚本 1.3.30 那条「服务端只认到 N/30」就是它）。
+
+### 三、改了什么
+
+| 位置 | 改前 | 改后 |
+|---|---|---|
+| `dapi` 项的 url | `https://prod.rewardsplatform.microsoft.com/` | **`https://rewards.bing.com/earn?section=streaks`**（和脚本读 Edge 分钟同一页） |
+| 名称 | Rewards 接口域 | **Rewards 会话（Edge 分钟）**——一眼看出红了会怎样 |
+| 判据 | `RPSSecAuth` / `_C_Auth` / `RwBf` / `ESTSAUTH` | **`_C_Auth` / `RwBf`**（`RPSSecAuth` 在 prod 域，打开 rewards 页永远读不到，留着只会误导） |
+| 人工提示 | 「看到 JSON 或空白页就算过」 | 「等到页面出来积分余额和『Edge』连签卡（不是 404 / 空白页）」 |
+| 静默等待 | 统一 15 秒 | 该站 **30 秒**（页面加载 5~10s + 接口往返），其余仍 15 秒 |
+| 人工等待 | 统一 300 秒 | 该站 **90 秒**（出得来就有，出不来就是真没登录，别让人干等 5 分钟） |
+
+实现上是新增 `LOGIN_SITE_BUDGET = {key: (静默秒数, 人工秒数)}` + `_wait_span()`，
+`_hydrate_one()` 与 `run_login_tour()` 各自取自己那一格，其余站点行为不变；
+两个新变量 `LOGIN_DAPI_HYDRATE_WAIT`（30）、`LOGIN_DAPI_TOUR_WAIT`（90）可覆盖。
+静默补的日志从「每站等 15秒」改成区间「每站等 15秒~30秒」。
+
+**语义变正确了**：补上 → 通过；真补不上 → 就是真缺，该红该让人登。不再是「永远红的假警报」。
+
+### 四、影响文件
+
+| 文件 | 版本 | 行数 | MD5 前 8 位 |
+|---|---|---|---|
+| `tools/zy.py` | 1.2.42 | 7854 | `5564fce0` |
+| `README.md` | — | 888 | `6ecc1f82` |
+
+脚本本体（1.3.32，13127 行 `a6861467`）未改动。
+
+### 五、怎么验证
+
+下一次初始化，`dehongliu` 这种情况应该看到：
+
+```
+❌ Rewards 会话（Edge 分钟）    缺 _C_Auth / RwBf 🤖可自动补
+🤖 dehongliu 静默补会话：1 个页面由服务端自己下发 cookie（每站等 30秒，最多 2 轮）
+✅ 「Rewards 会话（Edge 分钟）」自动补齐（命中 _C_Auth，共 N 个 cookie）
+```
+
+- 补上了 → `📋 站点 ✅ 5/5 个站点`，`🧹 BING_INIT_CLOSE=1 且全部过了：关闭浏览器`，**退出码 0**；
+- 没补上（profile 在 rewards 站确实没登录）→ 向导只等 **90 秒**，然后 `📋 站点 ❌ 缺 Rewards 会话（Edge 分钟）`，
+  去 `rewards.bing.com/earn` 登录一次即可；这时红是**对的**。
+
+签到跑起来后，Edge 那段应从 `🟡 读不到服务端分钟数，继续用估算` 变成
+`📄 Edge 连签：连签页面读到服务端分钟 x/30`。
+
+---
+
 ## v1.2.41 · 2026-12-11（仅 zy.py：初始化模式「人工最多只登 1 页」）
 
 > `tools/zy.py` 1.2.40 → **1.2.41**。脚本本体不动（仍是 1.3.32）。

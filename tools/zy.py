@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.41   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.42   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.41"
+__version__ = "1.2.42"
 
 import os
 import re
@@ -5554,15 +5554,31 @@ LOGIN_SITES = (
     ("rewards", "Rewards 积分页", "https://rewards.bing.com/earn",
      ("_RwBf", "RwBf", "_C_Auth"),
      "页面顶部有积分余额，且「分钟」连签卡带进度"),
-    ("dapi", "Rewards 接口域", "https://prod.rewardsplatform.microsoft.com/",
-     ("RPSSecAuth", "_C_Auth", "RwBf", "ESTSAUTH"),
-     "一般跟着上一页自动带过去；看到 JSON 或空白页就算过"),
+    # 这一项以前打开的是 prod.rewardsplatform.microsoft.com 的根路径 —— 那里是 404，
+    # 没有前端 JS 去调 dapi，服务端永远不会下发 _C_Auth/RwBf，于是每次初始化都必红、
+    # 还要白等 5 分钟。真正下发这两个 cookie 的是 rewards 的页面本身（前端跑起来后调接口），
+    # 所以改成打开和脚本读 Edge 分钟同一页：rewards.bing.com/earn?section=streaks。
+    # 缺 _C_Auth/RwBf 的直接后果：连签页 SSR 给未登录版本 → Edge 分钟真值读不到、
+    # 只能按「次数×5」估算，报满了也不结算。所以这一项必须能红，且红得有意义。
+    ("dapi", "Rewards 会话（Edge 分钟）", "https://rewards.bing.com/earn?section=streaks",
+     ("_C_Auth", "RwBf"),
+     "等到页面出来积分余额和「Edge」连签卡（不是 404 / 空白页）"),
     ("account", "账号中心", "https://account.live.com/",
      ("ESTSAUTH", "MSPAuth", "RPSSecAuth"),
      "能看到头像和姓名"),
 )
 LOGIN_SITE_WAIT = int(get_env("LOGIN_SITE_WAIT", "300"))   # 每个页面最多等多久（秒）
 LOGIN_SITES_HINT = {s[0]: s[4] for s in LOGIN_SITES}        # key → 人工通过标准（向导里提示用）
+
+# 每站的等待预算（秒）：{key: (静默补会话, 人工向导)}，没列的用上面两个全局值。
+#   · dapi 从「prod 的 404 根路径」换成 rewards 的 SPA 页后，要等前端 JS 真去调一次接口
+#     （页面加载 5~10 秒 + 接口往返），15 秒经常差一点点，给 30；
+#   · 反过来人工向导那一步不用久等：页面出来就有 cookie，出不来就是真没登录，
+#     让人对着一个页面干等 5 分钟毫无意义，收到 90 秒。
+LOGIN_SITE_BUDGET = {
+    "dapi": (int(get_env("LOGIN_DAPI_HYDRATE_WAIT", "30")),
+             int(get_env("LOGIN_DAPI_TOUR_WAIT", "90"))),
+}
 
 # ==============================
 # 🤖 静默补会话：把「人工只要登一页」变成真的
@@ -5698,6 +5714,13 @@ def _hydrate_one(sess, url, required, budget=None):
     return False, hit, host, ncookie
 
 
+def _wait_span(sites):
+    """把这一批站点的「静默等待预算」写成一个区间（日志用）：15秒 或 15秒~30秒。"""
+    waits = [(LOGIN_SITE_BUDGET.get(p[0]) or (LOGIN_HYDRATE_WAIT,))[0] for p in sites]
+    lo, hi = min(waits), max(waits)
+    return _fmt_dur(lo) if lo == hi else f"{_fmt_dur(lo)}~{_fmt_dur(hi)}"
+
+
 def _hydrate_sites(sess, name, sites, deadline=None):
     """无头把「不用人登」的站点补上：按顺序访问，每站等 cookie 落地。
     返回**仍然缺**的站点列表（补上的就不再让人点）。"""
@@ -5711,7 +5734,7 @@ def _hydrate_sites(sess, name, sites, deadline=None):
         # MSA 都没会话时，访问别的域也只会被弹回登录页，纯浪费时间和请求
         return left
     logger.info(f"  🤖 {name} 静默补会话：{len(left)} 个页面由服务端自己下发 cookie"
-                f"（每站等 {_fmt_dur(LOGIN_HYDRATE_WAIT)}，最多 {max(1, LOGIN_HYDRATE_ROUNDS)} 轮）")
+                f"（每站等 {_wait_span(left)}，最多 {max(1, LOGIN_HYDRATE_ROUNDS)} 轮）")
     done = set()
     for rnd in range(1, max(1, LOGIN_HYDRATE_ROUNDS) + 1):
         for key, label, url, required, _ok, _hit in left:
@@ -5719,7 +5742,8 @@ def _hydrate_sites(sess, name, sites, deadline=None):
                 logger.info(f"     ⏰ 总等待时间用完，静默补会话停止（还剩 "
                             f"{len([p for p in left if p[0] not in done])} 个）")
                 return [p for p in left if p[0] not in done]
-            good, hit, host, n = _hydrate_one(sess, url, required)
+            budget = (LOGIN_SITE_BUDGET.get(key) or (None, None))[0]
+            good, hit, host, n = _hydrate_one(sess, url, required, budget)
             if good:
                 done.add(key)
                 logger.info(f"     ✅ 「{label}」自动补齐（命中 {', '.join(hit[:3])}，共 {n} 个 cookie）")
@@ -5786,16 +5810,17 @@ def run_login_tour(it, misses, deadline=None):
                 logger.warning(f"  ⏰ {name} 总等待时间用完，剩下 {len(pending)} 个页面不再处理")
                 break
             key, label, url, required = pending[0][:4]
+            site_wait = (LOGIN_SITE_BUDGET.get(key) or (None, None))[1] or LOGIN_SITE_WAIT
             asked += 1
             logger.info(f"  ▶️ [{asked}/{total}] 打开「{label}」→ {url}")
             logger.info(f"     在 {LUMEN_URL} 里操作（窗口标题带账号名），直到：{LOGIN_SITES_HINT[key]}"
-                        f"（本站最多等 {_fmt_dur(LOGIN_SITE_WAIT)}）")
+                        f"（本站最多等 {_fmt_dur(site_wait)}）")
             try:
                 _goto(sess, url)
             except Exception as e:
                 logger.warning(f"     ⚠️ 导航失败：{e}")
 
-            end = time.time() + LOGIN_SITE_WAIT
+            end = time.time() + site_wait
             if deadline:
                 end = min(end, deadline)
             passed = False
