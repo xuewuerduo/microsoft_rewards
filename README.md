@@ -10,7 +10,7 @@
 | 文件 | 当前版本 | 版本号定义在 |
 | --- | --- | --- |
 | 脚本 `microsoft-rewards.user.js` | **1.3.32** | 第 4 行 `// @version` |
-| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.42 | 第 3 行 `# @version` |
+| 面板任务 `tools/zy.py`（容器内叫 `启动浏览器_朱雀.py`） | 1.2.43 | 第 3 行 `# @version` |
 | 部署工具 `tools/sc_deploy.py` | 1.1.9 | 第 3 行 `# @version` |
 | 商店发布 `tools/sc_sync.py` | 1.1.7 | 第 3 行 `# @version` |
 
@@ -179,11 +179,12 @@
 | `CDP_BASE_PORT` | `9222` | 每账号一个，依次 +1 |
 | `BING_INIT_ACCOUNTS` | 空 | **只做初始化**（不跑签到）：按名单拉起浏览器 → 扩展/脚本/授权 → **逐站点登录向导**。`all`=全部，或写目录名/邮箱（逗号分隔），见下 |
 | `BING_INIT_CLOSE` | `1` | 初始化模式下**全部站点都登录成功后**关掉浏览器 + 拆桌面；有站点没过时一律不关。设 `0` = 一直保持运行 |
+| `BING_INIT_KEEPALIVE_MIN` | `0` | 有站点没过时，本进程挂住多久（分钟）。`0` = 一直挂着，直到你在面板停任务（**进程不挂住，面板就会把浏览器/桌面一起收走**，日志里「保持运行」就成了空话） |
 | `BING_INIT_HYDRATE` | `1` | **静默补会话**：MSA 已登录时，其余 4 站的 cookie 由服务端在 302 链上自己下发，脚本无头访问一遍就补齐，**不需要你操作**。设 `0` = 每个页面都要你手动登 |
 | `LOGIN_SITE_WAIT` | `300` | 登录向导里**每个需要人登的页面**最多等多久（秒）。超时就跳过这页、进下一页，最后统一复核 |
 | `LOGIN_HYDRATE_WAIT` | `15` | 静默补会话时**每站**等 cookie 的预算（秒） |
 | `LOGIN_HYDRATE_ROUNDS` | `2` | 静默补不齐时再走几轮 302 链（次） |
-| `LOGIN_DAPI_HYDRATE_WAIT` | `30` | 只对「Rewards 会话（Edge 分钟）」这一站的静默等待（秒）。它要打开 rewards 的 SPA 页、等前端真去调一次接口，服务端才下发 `_C_Auth`，15 秒经常差一点 |
+| `LOGIN_DAPI_HYDRATE_WAIT` | `30` | 只对「Rewards 会话（Edge 分钟）」这一站的静默等待（秒）。它要打开 rewards 的 SPA 页、等前端真去调一次接口，服务端才下发会话 cookie（`_RwBf`），15 秒经常差一点 |
 | `LOGIN_DAPI_TOUR_WAIT` | `90` | 同一站交回人工时的等待（秒）。页面出来就有 cookie，出不来就是真没登录，不必让人干等 5 分钟 |
 
 ### 任务开关（`BING_TASKS`，zy.py v1.2.37 / 脚本 v1.3.19 起）
@@ -247,7 +248,7 @@ Edge 分钟不涨、积分不结算，常见根因就是某个域没登录 —�
 | 微软账号登录 | `login.live.com` | `ESTSAUTH` / `MSPAuth` / `RPSSecAuth` | 输邮箱 → 密码 →（如有）验证码 |
 | 必应搜索 | `www.bing.com` | `SRCHUID` / `_EDGE_S` / `NAP` | 右上角出现头像，不再显示「登录」 |
 | Rewards 积分页 | `rewards.bing.com/earn` | `_RwBf` / `RwBf` / `_C_Auth` | 顶部有积分余额、分钟连签卡有进度 |
-| Rewards 会话（Edge 分钟） | `rewards.bing.com/earn?section=streaks` | `_C_Auth` / `RwBf` | 页面出积分余额和「Edge」连签卡（不是 404 / 空白）。**缺它 = Edge 分钟真值读不到** |
+| Rewards 会话（Edge 分钟） | `rewards.bing.com/earn?section=streaks` | `_RwBf` / `_C_Auth` / `RwBf` | 页面出积分余额和「Edge」连签卡（不是 404 / 空白）。**缺它 = Edge 分钟真值读不到** |
 | 账号中心 | `account.live.com` | `ESTSAUTH` / `MSPAuth` | 能看到头像和姓名 |
 
 `MUID` **不算**登录判据（没登录也有），只看它会把「未登录」误判成已登录。
@@ -294,12 +295,14 @@ Edge 分钟不涨、积分不结算，常见根因就是某个域没登录 —�
 - **自动补不动才交回人工**：每站 `LOGIN_HYDRATE_WAIT`（默认 15 秒）× `LOGIN_HYDRATE_ROUNDS`（默认 2 轮），
   「Rewards 会话」那一站给 30 秒（要等页面前端跑起来），还不行就打开那一页等你操作。
   所以「补不齐」只是慢一点，不会把该登的页漏掉。
-- **「Rewards 会话（Edge 分钟）」这一项要红得起作用**：它判 `_C_Auth` / `RwBf`，缺了就连签页 SSR 只给未登录版本，
-  Edge 分钟真值读不到、只能按「次数×5」估算，报满也不结算。它红 = 该去 `rewards.bing.com/earn` 登录一次，
-  不是误报。打开的就是这一页，别再去 `prod.rewardsplatform.microsoft.com`（根路径 404，永远补不出来）。
+- **「Rewards 会话（Edge 分钟）」判的是 `_RwBf`**（zy.py 1.2.43 起；以前只认 `RwBf` / `_C_Auth`，名称少个下划线，
+  于是同一台 profile、同一个域会上演「Rewards 积分页 ✅ 已有 `_RwBf`」紧接「Rewards 会话 ❌ 缺 `_C_Auth / RwBf`」）。
+  缺它 = 连签页 SSR 只给未登录版本，Edge 分钟真值读不到、只能按「次数×5」估算，报满也不结算。
+  它红 = 该去 `rewards.bing.com/earn` 登录一次，打开的就是这一页，别再去 `prod.rewardsplatform.microsoft.com`（根路径 404，永远补不出来）。
 - **判据是「cookie 命中 + 页面不在登录页」**：只命中 cookie 但页面还停在 `login.live.com`，仍算没过（自动补用的是同一套判据）。
 - **全部过了才关浏览器**（`BING_INIT_CLOSE` 默认 1）：cookie 已落盘，关掉重开还在。有账号/站点没过时**不关**，方便你继续补。
-- 想让浏览器一直留着核对：`BING_INIT_CLOSE=0`。
+- **「不关」= 进程真的挂着**：没过时入口不会 return，日志停在「本进程保持挂起（不设上限）」这句，不再滚动是正常的；此时浏览器和 noVNC 桌面都在。以前只跳过兜底清理就 return，进程一退，面板把整组子进程收走，日志刚说完「保持运行」下一秒就黑屏（12-12 实测）。
+- 想让浏览器一直留着核对：`BING_INIT_CLOSE=0`（同样挂住进程）。
 - 总等待上限由 `DESKTOP_LOGIN_WAIT` 决定；**没配时默认 30 分钟**（正常任务里它是「0=一直等」，这个模式给了默认值，免得忘在那里）。
 - 名单里写错的账号会直接报错并列出可用账号，不会静默跳过。
 - 它和正常任务是互斥的：面板上已有任务在跑时，单实例保护会直接把新实例挡掉（避免两个进程抢同一批 profile）。
@@ -656,7 +659,7 @@ v1.3.16 起**不再退回按目录名取词**：没有邮箱就不带参数（�
 | `▶️ [i/n] 打开「站点」→ url` | 登录向导正在等你操作这一页（正常只会是 `login.live.com`） |
 | `💡 没看到 ESTSAUTHPERSISTENT` | 登录时没勾「保持登录」，浏览器重建后还要再登一次 |
 | `⏭ 「站点」超时未通过` | 这页等满 `LOGIN_SITE_WAIT` 没过，先跳下一页，最后复核（「Rewards 会话」那页只等 `LOGIN_DAPI_TOUR_WAIT`，默认 90 秒） |
-| `❌ Rewards 会话（Edge 分钟）` | 缺 `_C_Auth`/`RwBf` → Edge 分钟真值读不到。**这一项红是真问题，不是误报** |
+| `❌ Rewards 会话（Edge 分钟）` | 缺 `_RwBf` → Edge 分钟真值读不到。**这一项红是真问题，不是误报**（zy.py 1.2.43 起判据带下划线，不再假红） |
 | `🧹 BING_INIT_CLOSE=1 且全部过了` | 站点全齐，关浏览器 + 拆桌面 |
 
 ---

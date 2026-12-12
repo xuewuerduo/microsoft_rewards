@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.42   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.43   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.42"
+__version__ = "1.2.43"
 
 import os
 import re
@@ -5556,12 +5556,16 @@ LOGIN_SITES = (
      "页面顶部有积分余额，且「分钟」连签卡带进度"),
     # 这一项以前打开的是 prod.rewardsplatform.microsoft.com 的根路径 —— 那里是 404，
     # 没有前端 JS 去调 dapi，服务端永远不会下发 _C_Auth/RwBf，于是每次初始化都必红、
-    # 还要白等 5 分钟。真正下发这两个 cookie 的是 rewards 的页面本身（前端跑起来后调接口），
+    # 还要白等 5 分钟。真正下发这几个 cookie 的是 rewards 的页面本身（前端跑起来后调接口），
     # 所以改成打开和脚本读 Edge 分钟同一页：rewards.bing.com/earn?section=streaks。
-    # 缺 _C_Auth/RwBf 的直接后果：连签页 SSR 给未登录版本 → Edge 分钟真值读不到、
+    # 缺这些 cookie 的直接后果：连签页 SSR 给未登录版本 → Edge 分钟真值读不到、
     # 只能按「次数×5」估算，报满了也不结算。所以这一项必须能红，且红得有意义。
+    # ⚠ 1.2.43：判据里必须带 **_RwBf（下划线）**。容器里 profile 实际落的是 `_RwBf`，
+    #   `RwBf`（无下划线）和 `_C_Auth` 现在都不再下发 —— 12-12 实测：同一台 profile、
+    #   同一个域，上一行「Rewards 积分页」判 ✅ 已有 _RwBf，这一行却判 ❌ 缺 _C_Auth / RwBf，
+    #   于是每次初始化都假红 → 白等 2 分钟 → 白拉一次 noVNC 桌面让人登录 → 最后什么都对不上。
     ("dapi", "Rewards 会话（Edge 分钟）", "https://rewards.bing.com/earn?section=streaks",
-     ("_C_Auth", "RwBf"),
+     ("_RwBf", "_C_Auth", "RwBf"),
      "等到页面出来积分余额和「Edge」连签卡（不是 404 / 空白页）"),
     ("account", "账号中心", "https://account.live.com/",
      ("ESTSAUTH", "MSPAuth", "RPSSecAuth"),
@@ -5662,9 +5666,13 @@ def _site_plan_best(port, user_dir):
     return _site_plan_with(lambda url: names)
 
 
-def _log_site_plan(name, plan):
+def _log_site_plan(name, plan, hydrated=False):
     """把「需要登录哪些页面 / 哪些已经有了」打成一张小表（用户要的第一步就是这个）。
-    同时标出：哪些页面脚本能自动补（🤖），哪些必须人来登（👤）。"""
+    同时标出：哪些页面脚本能自动补（🤖），哪些必须人来登（👤）。
+
+    hydrated=True 表示这张表是「静默补会话已经跑过一遍之后」的复核结果：
+    此时再说「不用你操作，脚本无头自动补完」就是骗人（12-12 日志：静默补了两轮没补齐，
+    复核清单还在承诺自动补），改成明说「已经试过，没补上，要你手动过一下」。"""
     if not plan:
         logger.warning(f"  🧭 {name} 读不到 profile 的 cookie（浏览器数据未生成？），无法预判站点")
         return
@@ -5676,6 +5684,8 @@ def _log_site_plan(name, plan):
             note = f"已有 {', '.join(hit[:3])}"
         elif key == "msa" or not msa_ok:
             note = f"缺 {' / '.join(required[:3])} 👤需要你登"
+        elif hydrated:
+            note = f"缺 {' / '.join(required[:3])} 👤自动补没成功，要你登"
         else:
             note = f"缺 {' / '.join(required[:3])} 🤖可自动补"
         logger.info(f"     {'✅' if ok else '❌'} {label:<14} {note}")
@@ -5683,10 +5693,13 @@ def _log_site_plan(name, plan):
         logger.info(f"     → 要打开 {len(miss)} 个页面：{'、'.join(p[1] for p in miss)}")
         human = [p for p in miss if p[0] == "msa" or not msa_ok]
         auto = [p for p in miss if p not in human]
-        if auto and HYDRATE_ENABLE:
+        if auto and HYDRATE_ENABLE and not hydrated:
             logger.info(f"     → 其中 {len(auto)} 个脚本自动补（MSA 已登录，服务端会自己下发 cookie）")
         if human:
             logger.info(f"     → 你要登的只有：{'、'.join(p[1] for p in human)}")
+        elif hydrated:
+            logger.info(f"     → 静默补会话已经试过，没补上：{'、'.join(p[1] for p in miss)}"
+                        "（页面上确实要点一下，脚本补不了）")
         elif HYDRATE_ENABLE:
             logger.info("     → 不用你操作，脚本无头自动补完")
     else:
@@ -5772,11 +5785,15 @@ def _site_probe(sess, url):
         return None
 
 
-def run_login_tour(it, misses, deadline=None):
+def run_login_tour(it, misses, deadline=None, hydrate=True):
     """逐站登录向导：能自动补的不打扰人，只有必须人登的那一页才停下来等。
 
     misses: [(key, label, url, required, ok, hit)]，只放还缺会话的站点。
     deadline: 总截止时间戳（time.time()），到点就把剩下的页面跳过。
+    hydrate: 进来前是否还要再跑一次「静默补会话」。初始化模式里无头阶段已经补过
+             LOGIN_HYDRATE_ROUNDS 轮并明确打印「仍有 N 个要人工」，切到桌面后再跑一遍
+             等于自己打自己脸（12-12：11:21:09 说「仍有 1 个要人工」，11:21:09 又重新
+             「静默补会话」，白等 62 秒才真正让人操作），所以那边传 False。
     返回最后一次在线探测结果 {"ok":bool,"sites":[...]}。"""
     name, port, user_dir = it["name"], it["port"], it["user_dir"]
     email = it["acc"].get("email") or ""
@@ -5797,7 +5814,10 @@ def run_login_tour(it, misses, deadline=None):
     pending = list(misses)
     try:
         # ① 先静默补一轮：MSA 已在会话时，其余域的服务端会自己下发 cookie —— 人不用点
-        if pending and not any(p[0] == "msa" for p in pending):
+        if pending and not hydrate:
+            logger.info(f"  🤖 {name} 静默补会话这次跳过（前面已经补过 "
+                        f"{max(1, LOGIN_HYDRATE_ROUNDS)} 轮没补齐，直接请你手动过）")
+        if hydrate and pending and not any(p[0] == "msa" for p in pending):
             before = list(pending)
             pending = _hydrate_sites(sess, name, pending, deadline)
             gone = {p[0] for p in before} - {p[0] for p in pending}
@@ -6704,6 +6724,45 @@ def write_run_plan(plan: dict, run_seconds: int):
 #    不设这个变量 = 原来的正常签到流程，行为完全不变。
 # ==============================
 INIT_LOGIN_WAIT_DEFAULT = 1800   # 等手动登录的默认上限（秒）；DESKTOP_LOGIN_WAIT>0 时以它为准
+# 保留分支要挂住多久（分钟）：0 = 一直挂着，直到面板停任务或浏览器自己没了。
+INIT_KEEPALIVE_MIN = float(str(get_env("BING_INIT_KEEPALIVE_MIN", "0") or "0").strip() or "0")
+
+
+def _init_keepalive(items, keep_sec, poll=30):
+    """把进程挂住，让「浏览器保持运行」这句话成立（12-12 实测：这句话是假的）。
+
+    为什么必须挂住：chromium / labwc / wayvnc / websockify 都是本进程的子进程。main() 一返回、
+    python 一退出，面板（以及容器的进程组回收）就把整组子进程收走 —— 日志刚打完
+    「浏览器保持运行」，下一秒 noVNC 就是黑屏。只把入口 finally 的清理跳过不够，
+    「不主动关」和「活着」是两件事。
+    退出条件：① 所有受管浏览器都没了（用户自己关了 / 崩了）；② keep_sec>0 且到点；
+              ③ 面板停任务（SIGTERM 已被转成 KeyboardInterrupt，这里让它直接出去）。
+    返回仍在运行的账号名列表。"""
+    names = [it["name"] for it in items if it.get("pid")]
+    if not names:
+        return []
+    deadline = time.time() + keep_sec if keep_sec > 0 else None
+    nxt_beat = time.time() + 600
+    try:
+        while True:
+            alive = [n for n in names
+                     if any(it.get("name") == n and get_running_pid(it["user_dir"]) for it in items)]
+            if not alive:
+                logger.info("  ⚠️ 浏览器已经都不在了（被关掉或崩溃），初始化模式退出")
+                return []
+            now = time.time()
+            if deadline and now >= deadline:
+                logger.info(f"  ⏰ BING_INIT_KEEPALIVE_MIN={_fmt_dur(keep_sec)} 到点，初始化模式退出"
+                            "（浏览器是否还在取决于容器/面板，不是这里关的）")
+                return alive
+            if now >= nxt_beat:
+                nxt_beat = now + 600
+                logger.info(f"  💤 初始化模式常驻中：浏览器 {'、'.join(alive)} 在线，桌面在线；"
+                            "在面板点停止即收工")
+            time.sleep(max(1, min(poll, deadline - now if deadline else poll)))
+    except KeyboardInterrupt:
+        logger.info("  🛑 面板要求停止：初始化模式退出（浏览器与桌面由面板/容器回收）")
+        return names
 
 
 def _parse_init_accounts():
@@ -6843,7 +6902,7 @@ def run_account_init(sel, accounts) -> int:
                         hsess.close()
                     if len(left) < len(miss_now):
                         it["sites"] = _site_plan_best(port, user_dir) or it["sites"]
-                        _log_site_plan(name, it["sites"])
+                        _log_site_plan(name, it["sites"], hydrated=True)
             except Exception as e:
                 logger.warning(f"  ⚠️ {name} 静默补会话异常：{e}")
 
@@ -6869,6 +6928,9 @@ def run_account_init(sel, accounts) -> int:
         for it, _miss in pend:
             try:
                 close_browser(it["user_dir"], it["port"])
+                # 说清「关的是无头实例、cookie 不丢」，否则日志看上去像「关完了」
+                logger.info(f"  🔄 {it['name']} 无头实例已关，马上用同一个 profile 在桌面重开"
+                            f"（cookie 在磁盘上，不会掉登录）")
             except Exception as e:
                 logger.warning(f"  ⚠️ 关闭 {it['name']} 无头实例失败（继续）: {e}")
             time.sleep(1)
@@ -6878,12 +6940,18 @@ def run_account_init(sel, accounts) -> int:
                                  name=f"title-{it['name']}", daemon=True).start()
             wait_sec = DESKTOP_LOGIN_WAIT if DESKTOP_LOGIN_WAIT > 0 else INIT_LOGIN_WAIT_DEFAULT
             deadline = time.time() + wait_sec
-            logger.info(f"⏳ 向导总上限 {_fmt_dur(wait_sec)}（每个页面最多 {_fmt_dur(LOGIN_SITE_WAIT)}）；"
+            # 每个页面等多久要按「这批实际缺的站点」报，不能一律写 LOGIN_SITE_WAIT=5分：
+            # dapi 的预算是 1分30秒，写 5分就是自相矛盾（12-12：这里说 5分，下一页说 1分30秒）
+            site_max = max([(LOGIN_SITE_BUDGET.get(p[0]) or (None, None))[1] or LOGIN_SITE_WAIT
+                            for _it, m in pend for p in m] or [LOGIN_SITE_WAIT])
+            logger.info(f"⏳ 向导总上限 {_fmt_dur(wait_sec)}（这批页面单个最多 {_fmt_dur(site_max)}）；"
                         f"账号是一个一个来的，先别管另一个窗口")
             # 串行：一次只引导一个账号，两个窗口同时等会互相抢操作
             for it, miss in pend:
                 if miss:
-                    it["tour"] = run_login_tour(it, miss, deadline=deadline)
+                    # hydrate=False：无头阶段已经补过两轮并明确说「要人工」，
+                    # 切到桌面再补一遍只会白等 1 分钟（12-12 实测好了 62 秒）
+                    it["tour"] = run_login_tour(it, miss, deadline=deadline, hydrate=False)
                 else:
                     logger.info(f"🧭 {it['name']} 没有要补的页面（站点会话都在），只复核一次登录")
                 # 向导停了在最后一站（account.live.com 之类），复核要回 dashboard 才算准
@@ -6894,7 +6962,7 @@ def run_account_init(sel, accounts) -> int:
                     logger.info(f"  ✅ {it['name']} 登录复核：{it['login'].get('reason')}")
                 else:
                     logger.warning(f"  ⚠️ {it['name']} 登录复核：{it['login'].get('reason')}")
-                _log_site_plan(it["name"], it["sites"])
+                _log_site_plan(it["name"], it["sites"], hydrated=True)
         else:
             logger.warning("⚠️ 桌面拉起失败，无法进行登录向导；请检查 DESKTOP_ENABLE / 镜像桌面组件")
 
@@ -6944,6 +7012,14 @@ def run_account_init(sel, accounts) -> int:
                        "在 noVNC 里补完，或再跑一次初始化")
     logger.info("ℹ️ 浏览器保持运行（本模式不会开始签到）。")
     logger.info("ℹ️ 要正式跑任务：删掉环境变量 BING_INIT_ACCOUNTS 后重新启动任务。")
+    # 关键：不 return，把进程挂住 —— 不挂住的话面板一看到进程结束就会回收整组子进程，
+    # 上面那句「保持运行」当场变假（12-12 实际发生：日志说留着，noVNC 已经没了）。
+    if any(it.get("pid") for it in items):
+        span = (f"最长 {_fmt_dur(INIT_KEEPALIVE_MIN * 60)}" if INIT_KEEPALIVE_MIN > 0
+                else "不设上限，直到你在面板停任务")
+        logger.info(f"♾️ 本进程保持挂起（{span}）：日志不再滚动是正常的，"
+                    f"浏览器和桌面都还在；补完就删掉 BING_INIT_ACCOUNTS 重跑任务")
+        _init_keepalive(items, INIT_KEEPALIVE_MIN * 60)
     return 0 if all_ok else 1
 
 
@@ -6979,6 +7055,9 @@ def main():
         logger.info(f"  BING_INIT_CLOSE = {'1（初始化完关浏览器 + 拆桌面）' if INIT_CLOSE_BROWSER else '0（初始化完保持运行）'}")
         logger.info(f"  BING_INIT_HYDRATE = {'1（其余站点无头自动补，人工最多只登 1 页）' if HYDRATE_ENABLE else '0（每个页面都要人登）'}"
                     f"  每站等 {_fmt_dur(LOGIN_HYDRATE_WAIT)} × {max(1, LOGIN_HYDRATE_ROUNDS)} 轮")
+        logger.info("  BING_INIT_KEEPALIVE_MIN = "
+                    + (f"{INIT_KEEPALIVE_MIN:g} 分钟（到时进程退出，浏览器随容器收走）"
+                       if INIT_KEEPALIVE_MIN > 0 else "0（有站点没过时进程一直挂着，直到面板停任务）"))
     logger.info(f"  通知通道 = {NOTIFY_SOURCE}（渠道配置在朱雀面板）")
     logger.info(f"  CDP_BASE_PORT = {CDP_BASE_PORT}")
     logger.info(f"  HEADLESS_MODE = {HEADLESS_MODE}  DESKTOP_ENABLE = {DESKTOP_ENABLE}")
