@@ -15,6 +15,50 @@
 
 ---
 
+## v1.3.34 · 2026-12-12（脚本本体：修 `API.cookieAudit is not a function` —— 它让 dehongliu 的 Edge 整天一次都没上报）
+
+> `microsoft-rewards.user.js` 1.3.33 → **1.3.34**，13162 行 / `dcf38d84`。zy.py 不动（仍是 1.2.43）。
+
+### 一、现象
+
+dehongliu 12:46 那一轮，Edge 只有一行就没了，后面既不读分钟也不上报：
+
+```
+12:46:04 🟡 Edge 浏览连签异常: API.cookieAudit is not a function
+（之后全天没有一次「Edge 浏览连签：第 N/6 次上报」）
+```
+
+long 那台完全正常（11:49 就 `📄 读到服务端分钟 0/30`，12:37 做满 30/30），所以这条只在「第一遍读页面就失败」的账号上炸。
+
+### 二、根因
+
+1.3.32 给 Edge 加了「读不到真值就热身一次、顺手查 cookie 清单」的诊断，两处调用写的是 `API.cookieAudit()`，
+而这个方法实际定义在 **`Utils`** 对象里（`const Utils = {... async cookieAudit() ...}`），`API` 上没有。
+于是：
+- 诊断那处包了 try/catch → 静默失败，**「登录cookie：…」这行从来没打出来过**；
+- 热身那处（`_warmOnce`）没包 → TypeError 一路冒到 `EdgeStreak.run()` 的 catch，
+  整个 Edge 任务当轮直接返回 null，一次上报都不做。
+
+再加一刀：`_warmOnce` 一进门就写 `Config.edgeWarmDate = today`，崩了也算「今天热过了」，
+于是当天再也不会重试，等于把这条链锁死到明天。
+
+### 三、改了什么
+
+| 位置 | 改动 |
+|---|---|
+| `readServerMinutes` 诊断 | `API.cookieAudit()` → `Utils.cookieAudit()`；失败时也往 `why` 里写一行，不再静默 |
+| `_warmOnce` | 整段包 try/catch：热身只是辅助动作，挂了就打一行「热身失败，本轮继续用估算」，绝不带走 Edge 任务；调用改成 `Utils.cookieAudit()` |
+| `_warmOnce` 守卫 | `Config.edgeWarmDate` 改成**真跑完才写**，崩了不记，下一轮还能再试 |
+
+### 四、怎么验证
+
+1. dehongliu 下一轮不该再出现 `API.cookieAudit is not a function`；Edge 那段应恢复成
+   `📄 Edge 连签：连签页面读到服务端分钟 x/30` 或 `🟡 Edge 连签：读不到服务端分钟数…登录cookie：…（共 N 个）`
+   —— 后者会把「到底是脚本读不到 cookie，还是有 cookie 但服务端不给数据」写清楚。
+2. 打桩（`_warmOnce` 三组）：cookieAudit 缺失 → 不抛、不写日期；正常 → 记账并写日期；同日再进 → 直接 false。
+
+---
+
 ## v1.3.33 · 2026-12-12（脚本本体：修「不涨分」首轮误报 + Edge 已完成还说没推进）
 
 > `microsoft-rewards.user.js` 1.3.32 → **1.3.33**，13145 行 / `41c9f742`。zy.py 不动（仍是 1.2.43）。

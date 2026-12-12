@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.33
+// @version      1.3.34
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -8654,9 +8654,13 @@ const __scBgKeepAlive = (function() {
             /* 失败原因里补一行 cookie 实况：下次日志就能一眼分清
                「脚本读不到 cookie」和「cookie 有、服务端就是不给连签数据」。 */
             try {
-                const au = await API.cookieAudit();
+                /* cookieAudit 挂在 Utils 上，不挂在 API 上（1.3.32 写错成 API.*，
+                   结果这里静默失败 —— 诊断行「登录cookie：…」从来没打出来过） */
+                const au = await Utils.cookieAudit();
                 why.push(`登录cookie：${au.auth.length ? au.auth.join(",") : "无"}（共 ${au.total} 个）`);
-            } catch (_) {}
+            } catch (e) {
+                why.push(`读不到 cookie 清单（${String((e && e.message) || e).slice(0, 40)}）`);
+            }
             this._minutesDiag(false, why.join("；"));
             return null;
         },
@@ -8707,30 +8711,43 @@ const __scBgKeepAlive = (function() {
         async _warmOnce() {
             const today = Utils.getTodayNum();
             if (Number(GM_getValue("Config.edgeWarmDate", 0)) === today) return false;
-            GM_setValue("Config.edgeWarmDate", today);
-            const before = await API.cookieAudit();
-            let land = "";
-            for (const u of ["https://rewards.bing.com/", "https://rewards.bing.com/earn?section=streaks"]) {
-                try {
-                    const r = await Utils.xhrFull({
-                        url: u, cookie: false, timeout: 20000,
-                        headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/earn" }
-                    });
-                    land = String((r && r.finalUrl) || land);
-                } catch (e) {
-                    land = `请求失败（${String((e && e.message) || e).slice(0, 40)}）`;
+            /* 守卫在**跑完之后**才落盘（1.3.34 改）：以前一进来就写，万一中途崩了，
+               当天就再也不热身了 —— 12-12 dehongliu 就是这么被锁死的。 */
+            /* ⚠ 这一整段必须兜住异常：它只是「顺手把登录态抓一次」的辅助动作，
+               里面任何一步挂掉都不该把整个 Edge 任务带走。
+               1.3.32 的教训：这里调了 API.cookieAudit（那个方法其实挂在 Utils 上），
+               于是 TypeError 一路冒到 EdgeStreak.run 的 catch，日志只有一句
+               「🟡 Edge 浏览连签异常: API.cookieAudit is not a function」，
+               当天 Edge 一次都没上报（12-12 dehongliu 实测）。 */
+            try {
+                const before = await Utils.cookieAudit();
+                let land = "";
+                for (const u of ["https://rewards.bing.com/", "https://rewards.bing.com/earn?section=streaks"]) {
+                    try {
+                        const r = await Utils.xhrFull({
+                            url: u, cookie: false, timeout: 20000,
+                            headers: { "user-agent": RewardsAuto.ua.pc, "referer": "https://rewards.bing.com/earn" }
+                        });
+                        land = String((r && r.finalUrl) || land);
+                    } catch (e) {
+                        land = `请求失败（${String((e && e.message) || e).slice(0, 40)}）`;
+                    }
+                    await Utils.delay(Utils.randomRange(900, 1800));
                 }
-                await Utils.delay(Utils.randomRange(900, 1800));
+                try { await API.getCookieHeader(true); } catch (_) {}
+                const after = await Utils.cookieAudit();
+                const added = after.auth.filter(n => !before.auth.includes(n));
+                Utils.log(after.auth.length ? "🔑" : "🟡",
+                    `Edge 连签：自动取 rewards 登录态（落地 ${land || "未知"}）—— cookie ${before.total} → ${after.total} 个，`
+                    + (after.auth.length
+                        ? `登录 cookie：${after.auth.join(",")}`
+                        + (added.length ? `（本次新增 ${added.join(",")}）` : "（本来就有）")
+                        : "没有任何登录 cookie（这个 profile 在 rewards 站未登录，需人工登录一次）"));
+                /* 只有真跑完才记「今天热过了」；崩了不记，下一轮还能再试 */
+                GM_setValue("Config.edgeWarmDate", today);
+            } catch (e) {
+                Utils.log("🟡", `Edge 连签：热身（取 rewards 登录态）失败，本轮继续用估算 —— ${String((e && e.message) || e).slice(0, 80)}`);
             }
-            try { await API.getCookieHeader(true); } catch (_) {}
-            const after = await API.cookieAudit();
-            const added = after.auth.filter(n => !before.auth.includes(n));
-            Utils.log(after.auth.length ? "🔑" : "🟡",
-                `Edge 连签：自动取 rewards 登录态（落地 ${land || "未知"}）—— cookie ${before.total} → ${after.total} 个，`
-                + (after.auth.length
-                    ? `登录 cookie：${after.auth.join(",")}`
-                    + (added.length ? `（本次新增 ${added.join(",")}）` : "（本来就有）")
-                    : "没有任何登录 cookie（这个 profile 在 rewards 站未登录，需人工登录一次）"));
             return true;
         },
 
