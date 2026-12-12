@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.32
+// @version      1.3.33
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -11029,7 +11029,14 @@ const __scBgKeepAlive = (function() {
                 let rec = null;
                 try { rec = GM_getValue(storeKey, null); } catch (_) {}
                 if (!rec || typeof rec !== "object" || String(rec.day || "") !== day) {
-                    rec = { day, prog: it.prog, streak: 0 };
+                    /* 没有基线就不判，只把当前值记成基线，本轮跳过。
+                       ⚠ 这里以前是「先 rec.prog = 当前值，再走下面的 prog > rec.prog」——
+                       当前值就是本轮**结束时**的读数，自己比自己必然为假，于是每项白记一次
+                       「连续 1/N 轮没涨分」。12-12 实测：第 2 轮搜索 6/60 → 18/60（+12）、
+                       阅读 3/30 → 9/30（+6），12:20:04 却报「搜索本轮没涨分（18/60）」。
+                       代价只是「当天首个完成轮次不判」，比误报一条通知划算。 */
+                    try { GM_setValue(storeKey, { day, prog: it.prog, streak: 0 }); } catch (_) {}
+                    continue;
                 }
                 /* 做满了 / 今天这项没额度：清零，别拿昨天的残留继续数 */
                 if (!(it.max > 0) || it.prog >= it.max) {
@@ -11389,7 +11396,18 @@ const __scBgKeepAlive = (function() {
                     /* 把「这一步到底做了什么」写全：没结果时至少说明卡在哪，
                        否则日志里只有一句「检查进度」，看起来就像开关没生效。 */
                     if (!edgeRes) {
-                        Utils.log("  ", "Edge 浏览连签：本轮没有推进（间隔未到 / 未授权 / 出口未通过，详见上面的说明）");
+                        /* 先看「是不是已经做完了」：走完 6 次上报后 nextAt 被推到 30 分钟后，
+                           maybeReport 会一直返回 null，以前一律解释成「本轮没有推进」——
+                           12-12 实测 12:37:37 刚打完「任务已完成」，12:38:01 又说「没有推进」。 */
+                        const es = EdgeStreak.state();
+                        if (es.complete) {
+                            const real = es.serverMax > 0 ? `${es.serverMin}/${es.serverMax} 分钟` : "30/30 分钟";
+                            Utils.log("  ", `Edge 浏览连签：今日已达标（${real}），本轮不再上报`);
+                        } else {
+                            const ms = Math.max(0, Number(EdgePacer.nextAt) - Date.now());
+                            Utils.log("  ", "Edge 浏览连签：本轮没有推进（间隔未到 / 未授权 / 出口未通过，详见上面的说明）"
+                                + (ms > 0 ? `；距下次上报还有约 ${Math.round(ms / 60000)} 分钟` : ""));
+                        }
                     } else if (edgeRes.done) {
                         Utils.log("  ", "Edge 浏览连签：今日已达标");
                     } else if (edgeRes.skipped) {
