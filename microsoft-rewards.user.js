@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.35
+// @version      1.3.36
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -9162,7 +9162,18 @@ const __scBgKeepAlive = (function() {
                 st.serverAt = Date.now();
             }
             this.save(st);
-            const minsNow = Math.min(EDGE.TARGET_MINUTES, st.count * Math.max(1, st.intervalMin));
+            /* 这一行以前固定打 count×5，于是出现「第 4/6 次上报（累计约 20/30）」紧接
+               「任务已完成（30 分钟）」—— 同一件事两个数（12-14 13:09:44 / 13:09:46 dehongliu）。
+               有真值（serverEst=false）就以真值为准，没有才用 count×5 估算。 */
+            const perWin = Math.max(1, Number(st.intervalMin) || 5);
+            const estMin = Math.min(EDGE.TARGET_MINUTES, st.count * perWin);
+            const hasTruth = st.serverEst === false && Number(st.serverMax) > 0;
+            const minsNow = hasTruth
+                ? Math.min(Number(st.serverMax), Math.max(0, Number(st.serverMin) || 0))
+                : estMin;
+            const minTxt = hasTruth
+                ? `${minsNow}/${Number(st.serverMax)} 分钟`
+                : `累计约 ${minsNow}/${EDGE.TARGET_MINUTES} 分钟`;
             const gapMs = prevLast ? (now - prevLast) : 0;
             const gapTxt = gapMs
                 ? `距上次 ${Math.floor(gapMs / 60000)} 分 ${Math.round((gapMs % 60000) / 1000)} 秒，`
@@ -9170,7 +9181,7 @@ const __scBgKeepAlive = (function() {
             const nextTxt = (Math.max(1, st.intervalMin) * 60 * 1000 + st.jitterMs) / 60000;
             Utils.log(dup ? "🟡" : "🟢",
                 `Edge 浏览连签：第 ${st.count}/${total} 次上报${dup ? "（被判重，未记账）" : "已记账"}`
-                + `（${gapTxt}累计约 ${minsNow}/${EDGE.TARGET_MINUTES} 分钟；下次约 ${nextTxt.toFixed(1)} 分钟后）`);
+                + `（${gapTxt}服务端 ${minTxt}；下次约 ${nextTxt.toFixed(1)} 分钟后）`);
 
             await Utils.delay(Utils.randomRange(2000, 4000));
             const after = await API.getEdgeProfile(region);
@@ -9589,9 +9600,23 @@ const __scBgKeepAlive = (function() {
 
         setRestSkipSlot(slot) { GM_setValue("Config.restSkipSlot", Math.max(0, Math.round(Number(slot) || 0))); },
 
+        /* 今天还剩多少 PC 搜索配额（v1.3.36）：轮末由 runAll 落一条 {day, left}。
+           只有一个用途 —— 还有配额没做完就不排轮间休息：30 分钟唤醒 ×每轮只跑 5~10 分钟，
+           再休一个槽就是「14:10 收工、14:30 才跑」这种 20 分钟的纯空档。 */
+        markPcLeft(left) {
+            GM_setValue("Config.pcLeftToday",
+                { day: Utils.getTodayNum(), left: Math.max(0, Math.round(Number(left) || 0)) });
+        },
+        pcLeftToday() {
+            const box = GM_getValue("Config.pcLeftToday", null);
+            if (!box || Number(box.day) !== Utils.getTodayNum()) return 0;
+            return Math.max(0, Number(box.left) || 0);
+        },
+
         /* 这一轮到底跑不跑：{skip, rest, slot, spend, why}。
            rest = 跳过之后还剩几个空槽；spend = 本次是否真的要扣一个（同槽重复判定不扣）。
-           一律开跑的情形：收尾时段（默认 18 点后）、今天的第一次真正运行。 */
+           一律开跑的情形：收尾时段（默认 18 点后）、今天的第一次真正运行、
+           今天还有 PC 配额没做完（v1.3.36，见 markPcLeft）。 */
         decide(now = Date.now()) {
             const slot = Math.floor(now / this.SLOT_MS);
             if (this.isTail(now)) return { skip: false, rest: 0, slot, spend: false, why: "收尾时段不休息" };
@@ -9600,6 +9625,12 @@ const __scBgKeepAlive = (function() {
                不再重复扣（旧逻辑就是在这里把休息槽吃光的）。 */
             if (this.restSkipSlot() === slot) {
                 return { skip: true, rest: this.restLeft(), slot, spend: false, why: "本槽已判定休息（同槽重建，不重复扣）" };
+            }
+            /* v1.3.36：还有配额没做完 → 不排休息。休息槽原本是为了别太机械，
+               配上 30 分钟唤醒却成了「每轮只跑 5~10 分钟 + 空 20~50 分钟」的主因。 */
+            const pcLeft = this.pcLeftToday();
+            if (pcLeft > 0) {
+                return { skip: false, rest: 0, slot, spend: false, why: `今天还有 PC ${pcLeft} 分搜索没做完，不排休息` };
             }
             const left = this.restLeft();
             if (left > 0) return { skip: true, rest: left - 1, slot, spend: true, why: "休息槽未用完" };
@@ -11392,6 +11423,43 @@ const __scBgKeepAlive = (function() {
                         Utils.log("🔴", `${t.name} 执行异常：${e && e.message ? e.message : e}`);
                     }
                 }
+                /* 🔁 轮内续做（v1.3.36）：任务清单跑完之后，本轮往往才用了 5~10 分钟，
+                   而下一个唤醒在 30 分钟后 —— 中间那 20 分钟纯空档（14:00 开跑、14:10 收工、
+                   14:30 才再跑，实测天天如此）。只要今天配额没做完、距本轮 deadline 还有
+                   ≥6 分钟，就在**同一轮**里再走一段搜索/阅读：
+                   唤醒节拍不变、单拍间隔不变，只是不再提前收工。 */
+                try {
+                    const TOPUP_GAP_MS = 6 * 60 * 1000;
+                    let seg = 1, lastLeft = Infinity, topupSearched = 0, topupRead = 0;
+                    while (!this.aborted() && Date.now() + TOPUP_GAP_MS < roundDeadline) {
+                        const pcMax = Number(RewardsAuto.state.pcMax) || 0;
+                        const pcLeft = pcMax > 0 ? Math.max(0, pcMax - (Number(RewardsAuto.state.pcProgress) || 0)) : 0;
+                        const rdMax = Number(RewardsAuto.state.readMax) || 0;
+                        const rdLeft = rdMax > 0 ? Math.max(0, rdMax - (Number(RewardsAuto.state.readProgress) || 0)) : 0;
+                        const left = pcLeft + rdLeft;
+                        /* 今天真做完了 → 不空转；上一段一点没推进 → 别在这里死循环 */
+                        if (left <= 0 || left >= lastLeft) break;
+                        lastLeft = left;
+                        seg++;
+                        const minsLeft = Math.max(1, Math.round((roundDeadline - Date.now()) / 60000));
+                        Utils.log("🔁", `本轮还有 ${minsLeft} 分钟预算，续做第 ${seg} 段：`
+                            + `PC 搜索差 ${pcLeft} 分、阅读差 ${rdLeft} 分（不占下一个唤醒槽）`);
+                        if (pcLeft > 0 && Utils.taskOn("Tasks.search")) {
+                            try { await this.doSearch(roundDeadline); topupSearched++; }
+                            catch (e) { if (e && e.regionBlocked) throw e; Utils.log("🟡", `续做搜索异常：${e && e.message ? e.message : e}`); }
+                        }
+                        if (rdLeft > 0 && Date.now() + TOPUP_GAP_MS < roundDeadline && Utils.taskOn("Tasks.read")) {
+                            try { await this.doRead(roundDeadline); topupRead++; }
+                            catch (e) { if (e && e.regionBlocked) throw e; Utils.log("🟡", `续做阅读异常：${e && e.message ? e.message : e}`); }
+                        }
+                        if (seg >= 4) break;      // 一轮最多续 3 段（30 分钟预算本来就装不下更多）
+                    }
+                    if (topupSearched || topupRead) {
+                        Utils.log("🔁", `本轮续做结束：搜索 ${topupSearched} 段、阅读 ${topupRead} 段`);
+                    }
+                } catch (e) {
+                    if (e && e.regionBlocked) throw e;
+                }
                 if (dueThisRound["领分"]) {
                     try {
                         await this.doClaimPoints();
@@ -11764,6 +11832,12 @@ const __scBgKeepAlive = (function() {
                        这时给当天挂一个「全放开」标记 —— 不再按槽位等轮次，下一轮把所有没做的交卷型一次补齐。
                        不加这条，配额偏小（当天只跑 2 轮）时，排在槽位 3~4 的项会一直等到明天。 */
                     if (roundWorked) {
+                        /* 把「今天还剩多少 PC 配额」落盘（v1.3.36）：下一槽的 decide() 靠它决定
+                           该不该排休息。写在这里而不是轮末日志里 —— 汇总/通知都可能抛异常。 */
+                        const pcMaxNow = Number(RewardsAuto.state.pcMax) || 0;
+                        if (pcMaxNow > 0) {
+                            RoundPlan.markPcLeft(Math.max(0, pcMaxNow - (Number(RewardsAuto.state.pcProgress) || 0)));
+                        }
                         const pcDone = Number(RewardsAuto.state.pcMax) > 0
                             && Number(RewardsAuto.state.pcProgress) >= Number(RewardsAuto.state.pcMax);
                         if (pcDone && !RoundPlan.ONESHOT_KEYS.filter(k => !RoundPlan.oneshotOff(k))
@@ -11782,6 +11856,13 @@ const __scBgKeepAlive = (function() {
                             ? this.preRestSlots
                             : RoundPlan.restLeft();
                         this.preRestSlots = null;
+                        /* 轮末再落一次盘（v1.3.36）：ScriptCat 的 GM 写是异步的，开跑时那次写
+                           也可能丢 —— 12-14 12:32 dehongliu 写的是 3，13:00 读回来是 0，
+                           于是「休息 3 个槽」的预告（14:30）当场作废、13:00 直接开跑。
+                           两个时点各写一次，中一次就够。 */
+                        if (typeof restSlots === "number" && restSlots >= 0) {
+                            try { RoundPlan.setRest(restSlots); } catch (_) {}
+                        }
                         const wakeAt = Sched.nextWakeAt(Date.now());
                         if (RoundPlan.isTail(wakeAt)) {
                             /* 收尾时段（默认 18 点后）decide() 直接放行休息，这里排的槽根本用不上。
