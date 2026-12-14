@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.36
+// @version      1.3.37
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -178,6 +178,27 @@ Config:
         min: 30
         max: 1440
         unit: 分
+    rhythmMin:
+        title: 轮内节奏-本轮目标用时下限(分钟，默认12；每轮在这个下限和上限之间随机掷一个目标，任务量不变、只把动作摊开到这段时间里)
+        type: number
+        default: 12
+        min: 3
+        max: 40
+        unit: 分钟
+    rhythmMax:
+        title: 轮内节奏-本轮目标用时上限(分钟，默认24；两个值相同=每轮固定时长)
+        type: number
+        default: 24
+        min: 3
+        max: 40
+        unit: 分钟
+    rhythmStartMax:
+        title: 轮内节奏-起跑随机延迟上限(秒，默认90；唤醒后随机等 0~该值秒才开跑，0=唤醒即跑)
+        type: number
+        default: 90
+        min: 0
+        max: 600
+        unit: 秒
 Tasks:
     sign:
         title: 每日签入
@@ -9613,6 +9634,43 @@ const __scBgKeepAlive = (function() {
             return Math.max(0, Number(box.left) || 0);
         },
 
+        /* ── 轮内节奏（v1.3.37）──
+           只改「什么时候做」，不改「做多少」：本轮任务清单一字不动，
+           但轮开始掷一个目标用时（rhythmMin~rhythmMax），任务之间按
+           「剩余目标时间 ÷ 剩余间隙数」插等待，每次再乘 0.4~1.6 的抖动。
+           于是每轮的动作时间点都不一样：有的轮 12 分钟收工、有的 24 分钟，
+           搜索/阅读/卡片散在这段时间里，不再「一到点 5 分钟全部做完、剩下 20 分钟纯空」。
+           任务本身做超了就不等（remain<=0 直接跳过），不会被硬拖到上限。 */
+        RHYTHM_GAP_MIN_MS: 2000,
+
+        rhythmCfg() {
+            const num = (k, d) => {
+                const v = Number(GM_getValue(k, d));
+                return Number.isFinite(v) ? v : d;
+            };
+            const lo = Math.max(3, Math.min(40, num("Config.rhythmMin", 12)));
+            const hi = Math.max(3, Math.min(40, num("Config.rhythmMax", 24)));
+            const a = Math.min(lo, hi), b = Math.max(lo, hi);
+            return {
+                minMs: a * 60000,
+                maxMs: b * 60000,
+                startMaxMs: Math.max(0, Math.min(600, num("Config.rhythmStartMax", 90))) * 1000
+            };
+        },
+
+        pickRhythm(now = Date.now()) {
+            const c = this.rhythmCfg();
+            /* 目标用时不越过本轮预算（留 3 分钟给领分/二次扫描/Edge 收尾） */
+            const cap = ROUND_BUDGET_MS - 3 * 60000;
+            const minMs = Math.max(60000, Math.min(c.minMs, cap));
+            const maxMs = Math.max(minMs, Math.min(c.maxMs, cap));
+            return {
+                targetMs: Math.round(minMs + Math.random() * (maxMs - minMs)),
+                startDelayMs: Math.round(Math.random() * c.startMaxMs),
+                pickedAt: now
+            };
+        },
+
         /* 这一轮到底跑不跑：{skip, rest, slot, spend, why}。
            rest = 跳过之后还剩几个空槽；spend = 本次是否真的要扣一个（同槽重复判定不扣）。
            一律开跑的情形：收尾时段（默认 18 点后）、今天的第一次真正运行、
@@ -9893,6 +9951,41 @@ const __scBgKeepAlive = (function() {
         /* 到点或被强制收尾后，长循环要尽快退出，别再往微软发请求 */
         aborted() { return !!this.abortRound; },
 
+        /* 长等待也要能被「到点收尾」打断：分片睡，每片看一眼 aborted()。
+           直接 await Utils.delay(20 分钟) 会让收尾多等 20 分钟，日志里就成了「已超时但仍不退出」。 */
+        async rhythmSleep(ms) {
+            let left = Math.max(0, Math.round(Number(ms) || 0));
+            while (left > 0 && !this.aborted()) {
+                const step = Math.min(left, 15000);
+                await Utils.delay(step);
+                left -= step;
+            }
+            return left <= 0;
+        },
+
+        /* 轮内节奏等待（v1.3.37）：在第 nextName 个任务之前，按「剩余目标时间 ÷ 剩余间隙数」等一会儿。
+           只是把动作摊开，不增加也不减少任务量；本轮已经用超目标用时就不等（返回 0）。
+           slotsLeft = 这之后还剩几个间隙（含领分/二次扫描/Edge 那段，至少 1）。 */
+        async rhythmPause(nextName, slotsLeft, roundDeadline) {
+            const r = this.rhythm;
+            if (!r || slotsLeft <= 0) return 0;
+            const elapsed = Date.now() - this.runningSince - (r.startDelayMs || 0);
+            const remain = r.targetMs - Math.max(0, elapsed);
+            if (remain <= RoundPlan.RHYTHM_GAP_MIN_MS) return 0;
+            const base = remain / slotsLeft;
+            /* 0.4~1.6 倍抖动：同样是「摊开」，快慢也不会每轮一个样 */
+            const ms = Math.round(base * (0.4 + Math.random() * 1.2));
+            const cap = roundDeadline - Date.now() - 60000;   // 给收尾留 1 分钟
+            const wait = Math.max(0, Math.min(ms, cap));
+            if (wait < RoundPlan.RHYTHM_GAP_MIN_MS) return 0;
+            const usedMin = Math.max(0, Math.round((Date.now() - this.runningSince) / 60000));
+            Utils.log("⏳", `按本轮节奏等 ${Math.round(wait / 1000)} 秒再做「${nextName}」`
+                + `（目标 ${Math.round(r.targetMs / 60000)} 分钟，已用 ${usedMin} 分钟）`);
+            this.rhythmWaited = (Number(this.rhythmWaited) || 0) + wait;
+            await this.rhythmSleep(wait);
+            return wait;
+        },
+
         releaseRound(opts = {}) {
             const done = [];
             const soft = (name, fn) => {
@@ -9906,6 +9999,7 @@ const __scBgKeepAlive = (function() {
                 this.promosTimes = 0;
                 this.claimSummary = "";
                 this.claimReason = "";
+                this.rhythm = null;      // 轮内节奏（v1.3.37）：本轮结束就作废，下一轮重新掷
             });
 
             /* ② 本轮业务状态（RewardsAuto.state 里只对本轮有意义的字段）。
@@ -11249,7 +11343,18 @@ const __scBgKeepAlive = (function() {
                 RewardsAuto.state.monthlyComplete = false;
                 RewardsAuto.state.webNoAuth = false;
                 RewardsAuto.state.webFailStreak = 0;
-                RewardsAuto.state.startTime = Utils.getTimestamp();
+                RewardsAuto.state.startTime = this.runningSince;
+                /* ── 轮内节奏（v1.3.37）──
+                   唤醒后先随机等一小会儿再开跑（默认 0~90 秒），然后给本轮掷一个目标用时
+                   （默认 12~24 分钟）。任务量不变，下面每个任务之间按剩余目标时间插随机等待，
+                   于是「14:00 那一轮什么时候做哪一项」天天都不同，也不会 5 分钟干完就空 20 分钟。 */
+                this.rhythm = RoundPlan.pickRhythm();
+                this.rhythmWaited = 0;   // 本轮节奏等待累计（只用于轮末报「真干活用了多久」）
+                const rhythmMin = Math.max(1, Math.round(this.rhythm.targetMs / 60000));
+                Utils.log("🎲", `本轮节奏：目标用时约 ${rhythmMin} 分钟`
+                    + `（${RoundPlan.rhythmCfg().minMs / 60000}~${RoundPlan.rhythmCfg().maxMs / 60000} 分钟里随机）`
+                    + `，起跑随机延迟 ${Math.round(this.rhythm.startDelayMs / 1000)} 秒；任务量不变，只是摊开做`);
+                if (this.rhythm.startDelayMs > 0) await this.rhythmSleep(this.rhythm.startDelayMs);
                 Utils.log("🚀", "启动全能自动化任务...");
                 this.init();
                 if (!(await API.checkRegion())) {
@@ -11414,7 +11519,13 @@ const __scBgKeepAlive = (function() {
                 const orderSeed = `${CDP.PORT}@${this.runningSince}`;
                 const orderedTasks = seededShuffle(independentTasks, orderSeed);
                 Utils.log("🎲", `本轮任务顺序（端口 ${CDP.PORT}）：签到 → ${orderedTasks.map(t => t.name).join(" → ")} → 领分 → 二次扫描 → Edge`);
-                for (const t of orderedTasks) {
+                for (let i = 0; i < orderedTasks.length; i++) {
+                    if (this.aborted()) break;
+                    const t = orderedTasks[i];
+                    /* v1.3.37：任务之间按本轮节奏随机等一会儿，把动作摊开到目标用时里。
+                       不改变任务量 —— 该搜几次还是几次、该读几篇还是几篇。 */
+                    const slotsLeft = orderedTasks.length - i + 1;   // +1 留给后面的领分/二次扫描/Edge
+                    await this.rhythmPause(t.name, slotsLeft, roundDeadline);
                     if (this.aborted()) break;
                     try { await t.run(); }
                     catch (e) {
@@ -11422,43 +11533,6 @@ const __scBgKeepAlive = (function() {
                         if (e && e.roundAborted) throw e;
                         Utils.log("🔴", `${t.name} 执行异常：${e && e.message ? e.message : e}`);
                     }
-                }
-                /* 🔁 轮内续做（v1.3.36）：任务清单跑完之后，本轮往往才用了 5~10 分钟，
-                   而下一个唤醒在 30 分钟后 —— 中间那 20 分钟纯空档（14:00 开跑、14:10 收工、
-                   14:30 才再跑，实测天天如此）。只要今天配额没做完、距本轮 deadline 还有
-                   ≥6 分钟，就在**同一轮**里再走一段搜索/阅读：
-                   唤醒节拍不变、单拍间隔不变，只是不再提前收工。 */
-                try {
-                    const TOPUP_GAP_MS = 6 * 60 * 1000;
-                    let seg = 1, lastLeft = Infinity, topupSearched = 0, topupRead = 0;
-                    while (!this.aborted() && Date.now() + TOPUP_GAP_MS < roundDeadline) {
-                        const pcMax = Number(RewardsAuto.state.pcMax) || 0;
-                        const pcLeft = pcMax > 0 ? Math.max(0, pcMax - (Number(RewardsAuto.state.pcProgress) || 0)) : 0;
-                        const rdMax = Number(RewardsAuto.state.readMax) || 0;
-                        const rdLeft = rdMax > 0 ? Math.max(0, rdMax - (Number(RewardsAuto.state.readProgress) || 0)) : 0;
-                        const left = pcLeft + rdLeft;
-                        /* 今天真做完了 → 不空转；上一段一点没推进 → 别在这里死循环 */
-                        if (left <= 0 || left >= lastLeft) break;
-                        lastLeft = left;
-                        seg++;
-                        const minsLeft = Math.max(1, Math.round((roundDeadline - Date.now()) / 60000));
-                        Utils.log("🔁", `本轮还有 ${minsLeft} 分钟预算，续做第 ${seg} 段：`
-                            + `PC 搜索差 ${pcLeft} 分、阅读差 ${rdLeft} 分（不占下一个唤醒槽）`);
-                        if (pcLeft > 0 && Utils.taskOn("Tasks.search")) {
-                            try { await this.doSearch(roundDeadline); topupSearched++; }
-                            catch (e) { if (e && e.regionBlocked) throw e; Utils.log("🟡", `续做搜索异常：${e && e.message ? e.message : e}`); }
-                        }
-                        if (rdLeft > 0 && Date.now() + TOPUP_GAP_MS < roundDeadline && Utils.taskOn("Tasks.read")) {
-                            try { await this.doRead(roundDeadline); topupRead++; }
-                            catch (e) { if (e && e.regionBlocked) throw e; Utils.log("🟡", `续做阅读异常：${e && e.message ? e.message : e}`); }
-                        }
-                        if (seg >= 4) break;      // 一轮最多续 3 段（30 分钟预算本来就装不下更多）
-                    }
-                    if (topupSearched || topupRead) {
-                        Utils.log("🔁", `本轮续做结束：搜索 ${topupSearched} 段、阅读 ${topupRead} 段`);
-                    }
-                } catch (e) {
-                    if (e && e.regionBlocked) throw e;
                 }
                 if (dueThisRound["领分"]) {
                     try {
@@ -11559,6 +11633,17 @@ const __scBgKeepAlive = (function() {
                 } catch (_) {}
                 const endTime = Utils.getTimestamp();
                 const totalTime = ((endTime - RewardsAuto.state.startTime) / 1000).toFixed(1);
+                /* 节奏回顾（v1.3.37）：这一轮目标多久、实际用多久。
+                   任务量不变，只有时长在 rhythmMin~rhythmMax 之间随机 —— 差值就是摊开的程度。 */
+                if (this.rhythm) {
+                    const usedSec = Math.round((endTime - this.runningSince) / 1000);
+                    const waitedSec = Math.round((Number(this.rhythmWaited) || 0) / 1000);
+                    const workSec = Math.max(0, usedSec - waitedSec - Math.round((this.rhythm.startDelayMs || 0) / 1000));
+                    Utils.log("🎲", `本轮节奏收工：目标约 ${Math.round(this.rhythm.targetMs / 60000)} 分钟，`
+                        + `实际用了 ${Math.floor(usedSec / 60)} 分 ${usedSec % 60} 秒`
+                        + `（其中节奏等待 ${Math.floor(waitedSec / 60)} 分 ${waitedSec % 60} 秒、`
+                        + `起跑延迟 ${Math.round(this.rhythm.startDelayMs / 1000)} 秒、真干活 ${Math.floor(workSec / 60)} 分 ${workSec % 60} 秒）`);
+                }
                 const endBalance = await API.getBalance();
                 const earned = (startBalance > 0 && endBalance > 0) ? (endBalance - startBalance) : 0;
                 /* 汇总前补一次 Edge 连签的服务端回读：
