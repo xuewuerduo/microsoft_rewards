@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.43   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.44   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.43"
+__version__ = "1.2.44"
 
 import os
 import re
@@ -611,6 +611,12 @@ ALERT_NO_RUN = os.getenv("ALERT_NO_RUN", "1") in ("1", "true", "yes", "on")
 # 否则每个账号第一轮都会误报「脚本未运行」。原 40 是按 20 分钟节拍定的，换 30 分钟后
 # 只剩 5 分钟余量，后台定时器一延迟就会误报，故抬到 50（留 15 分钟余量）。
 NO_RUN_GRACE_MIN = int(os.getenv("NO_RUN_GRACE_MIN", "50"))
+# 快速自愈宽限（秒，v1.2.44）：部署时已经用「立即运行」踢过一脚，脚本正常几秒内
+# 必出日志。过了这么久还零脚印就别等 50 分钟 —— 直接进入分阶段自愈
+# （补踢 → reload 扩展 → 重启浏览器）。2026-12-15 long 就是沙箱握手失败后
+# 静默挂了一下午，日志采集侧还看不到那几条无脚本名的内部错误。
+SC_NORUN_GRACE_SEC = int(os.getenv("SC_NORUN_GRACE_SEC", "45") or 45)
+SC_NORUN_REPAIR = os.getenv("SC_NORUN_REPAIR", "1") in ("1", "true", "yes", "on")
 # 脚本「跑到一半停摆」阈值（分钟）。按 30 分钟节拍定：一轮结束后
 # 到下一轮开跑之间，正常情况下最长静默 ≈ 30 分钟（等 cron）+ 5 分钟（错峰）= 35 分钟。
 # 原来 40 分钟是按 20 分钟节拍定的，换 30 分钟节拍后会把正常的轮间空窗判成停摆，
@@ -2579,6 +2585,9 @@ _EXT_BUNDLE_LOCK = threading.Lock()
 # 启动预检的间隔：同一进程内重复调用（启动一次 + 开跑前复核一次）不重查、不重下
 SC_EXT_PREP_MIN_GAP = int(os.getenv("SC_EXT_PREP_MIN_GAP", "300") or 300)
 _NORUN_ALERTED = set()     # 已告警过的账号，避免每轮检查都重复弹
+_NORUN_WAKE = threading.Event()   # 采集侧发现沙箱报错 → 立刻叫醒守护，不等轮询
+_SANDBOX_ERR = {}          # name -> (ts, msg) 脚本猫后台沙箱握手失败等内部错误
+_NORUN_FIX = {}            # name -> {"stage", "next"} 零脚印分阶段自愈进度
 _STALL_ALERTED = {}        # name -> 上次「停摆」告警时刻（隔一段时间才重复告警/重试修复）
 _STALL_TRIES = {}          # name -> 已经尝试过几次自动修复（第 2 次起改成 reload 扩展）
 _NORUN_LOCK = threading.Lock()
@@ -2985,8 +2994,22 @@ def _sc_reader(name, port):
                                         lvl = lg.get("l") or "info"
                                         comp = lg.get("c") or ""
                                         sname = (lg.get("n") or "").strip()
-                                        # 完全忽略脚本猫插件自身日志：只采集能识别出用户脚本（有脚本名）的日志
+                                        # 无脚本名的内部日志：以前整条丢弃，于是 12-15 long 那种
+                                        # 「offscreen-sandbox-handshake 超时」致命信息前台完全看不到。
+                                        # 错误类（尤其沙箱/offscreen）照常打印并记下故障，立刻叫醒守护自愈。
                                         if not sname:
+                                            m0 = (lg.get("m") or "").replace("\n", " ↵ ")
+                                            low0 = (m0 + " " + comp).lower()
+                                            if lvl == "error" or "sandbox" in low0:
+                                                ts0 = lg.get("t") or 0
+                                                tt0 = time.strftime("%H:%M:%S", time.localtime(ts0 / 1000)) if ts0 else "--:--:--"
+                                                print(f"[{tt0}] [{name}] [内部:{comp or 'scriptcat'}] {m0}", flush=True)
+                                                if "sandbox" in low0 or "offscreen" in low0:
+                                                    with _NORUN_LOCK:
+                                                        _SANDBOX_ERR[name] = (time.time(), m0[:200])
+                                                    _NORUN_WAKE.set()
+                                                if lvl == "error":
+                                                    errs.append(f"ScriptCat内部: {m0}")
                                             continue
                                         # 脚印：有用户脚本日志 = 脚本确实在跑（用于「完全没跑」告警兜底）
                                         # 但脚本猫自己的安装/更新提示不算脚印：它只能证明「脚本装上了」，
@@ -3111,6 +3134,62 @@ def _stall_repair(name, port, attempt):
         return False, "%s: %s" % (type(e).__name__, e)
 
 
+def _reload_ext_for_selfheal(port, user_dir=None):
+    """reload 脚本猫扩展（同路径同 ID，Cookie 授权与脚本都保留）→ 重建 SW/offscreen 宿主。
+    用于沙箱握手失败：ScriptCat 一旦握手超时就会「proceeding without a verified sandbox
+    channel」，之后所有 runScript 都被静默丢弃，只有重载扩展或重启浏览器才能恢复。"""
+    sd = _load_sc_deploy()
+    if not sd or not port:
+        return False, "sc_deploy 不可用或端口为空"
+    try:
+        eid = sd.resolve_ext_id(port, ext_dir=_scriptcat_ext_dir(user_dir),
+                                user_dir=user_dir, guess=False)
+        if not eid:
+            return False, "认不到脚本猫扩展 ID"
+        ok = sd.reload_ext(port, eid, log=lambda m: logger.info("    " + str(m).strip()))
+        if ok:
+            time.sleep(3)      # 等 SW / offscreen 重建完再触发
+        return bool(ok), (f"已 reload 扩展 {eid}" if ok else "reload 扩展失败")
+    except Exception as e:
+        return False, f"reload 扩展异常: {e}"
+
+
+def _restart_browser_for_selfheal(name, port, user_dir):
+    """零脚印自愈最后一步：关掉旧浏览器 → 重新拉起 → 等就绪 → 确保脚本就绪。"""
+    if not user_dir:
+        user_dir = os.path.join(CHROME_USER_DATA_BASE, f"user-{name}")
+    try:
+        close_browser(user_dir, port)
+    except Exception as e:
+        logger.warning(f"    · 关闭旧浏览器异常（继续重启）: {e}")
+    time.sleep(2)
+    try:
+        proc = launch_chrome(user_dir, port, headless=True)
+        wait_browser_ready(user_dir, port, timeout=40)
+        with _ACCOUNT_LOCK:
+            _ACCOUNT_BROWSERS[name] = {"pid": proc.pid, "port": port, "user_dir": user_dir}
+        _ensure_script_deploy(name, user_dir, port, run=False)
+        return True, f"已重启浏览器（PID={proc.pid}）"
+    except Exception as e:
+        return False, f"重启浏览器失败: {e}"
+
+
+def _no_run_selfheal_step(name, port, user_dir, action):
+    """执行一步零脚印自愈，返回 (ok, detail)。"""
+    if action == "kick":
+        ok = _kick_script(name, port, why="零脚印自愈", force=True)
+        return ok, ("已再次触发立即运行" if ok else "再次触发立即运行失败")
+    if action == "reload":
+        ok, detail = _reload_ext_for_selfheal(port, user_dir)
+        kicked = _kick_script(name, port, why="沙箱重建", force=True) if port else False
+        return kicked, detail + ("；已重新触发立即运行" if kicked else "；重新触发失败")
+    if action == "restart":
+        ok, detail = _restart_browser_for_selfheal(name, port, user_dir)
+        kicked = _kick_script(name, port, why="重启后触发", force=True) if ok else False
+        return kicked, detail + ("；已触发立即运行" if kicked else "；触发失败")
+    return False, f"未知自愈动作 {action}"
+
+
 def _no_run_watch():
     """🚨 脚本运行守护：两种异常各查一次。
 
@@ -3126,13 +3205,16 @@ def _no_run_watch():
        → 直接关掉这个账号的浏览器。② 是「先救」，③ 是「救不活就止损」：
        脚本报不出「全部完成」的账号会一直挂到收工，5 个账号就是 5 个常驻 Chromium。
        所以 ③ 排在 ② 前面判断，止损后 ② 不会再对已收尾的账号做修复。"""
-    check_every = 120    # 每 2 分钟检查一次
+    check_every = 20     # 每 20 秒检查一次（零脚印自愈要快；采集侧报错会立刻叫醒）
     while True:
-        time.sleep(check_every)
+        _NORUN_WAKE.wait(check_every)
+        _NORUN_WAKE.clear()
         now = time.time()
         with _ACCOUNT_LOCK:
             names = list(_ACCOUNT_BROWSERS.keys())
-            ports = {n: (_ACCOUNT_BROWSERS.get(n) or {}).get("port") for n in names}
+            infos = {n: dict(_ACCOUNT_BROWSERS.get(n) or {}) for n in names}
+            ports = {n: infos[n].get("port") for n in names}
+            dirs = {n: infos[n].get("user_dir") for n in names}
             done = set(_ACCOUNT_DONE.keys())
         with _NORUN_LOCK:
             starts = dict(_WATCH_START)
@@ -3140,27 +3222,57 @@ def _no_run_watch():
             alerted = set(_NORUN_ALERTED)
             last_ts = dict(_LAST_LOG_TS)
             stall_alerted = dict(_STALL_ALERTED)
+            sandbox = dict(_SANDBOX_ERR)
+            fixes = {k: dict(v) for k, v in _NORUN_FIX.items()}
 
-        # ── ① 完全没跑 ──
+        # ── ① 完全没跑 / 脚本猫沙箱握手失败 → 分阶段自愈（v1.2.44）──
+        #    部署时已经「立即运行」踢过一脚，过了 SC_NORUN_GRACE_SEC 秒仍零脚印就开修：
+        #    有沙箱握手报错 → reload 扩展（重建后台宿主）→ 重启浏览器；
+        #    没这条报错 → 先补踢 → reload 扩展 → 重启浏览器；都不行才告警。
         for n in names:
-            if n in done or n in feet or n in alerted:
+            if n in done or n in alerted:
+                continue
+            if n in feet:
+                with _NORUN_LOCK:
+                    _NORUN_FIX.pop(n, None)      # 已经出日志：清掉自愈进度
                 continue
             started_at = starts.get(n)
-            if not started_at or (now - started_at) < NO_RUN_GRACE_MIN * 60:
+            if not started_at:
                 continue
-            # 宽限期已过仍零脚印 → 判定脚本未运行，单独告警
+            sb = sandbox.get(n)
+            plan = ["reload", "restart"] if sb else ["kick", "reload", "restart"]
+            fx = fixes.get(n) or {"stage": 0, "next": started_at + SC_NORUN_GRACE_SEC}
+            if now < float(fx.get("next") or 0):
+                continue
+            stage = int(fx.get("stage") or 0) + 1
+            if stage > len(plan):
+                with _NORUN_LOCK:
+                    _NORUN_ALERTED.add(n)
+                    _NORUN_FIX.pop(n, None)
+                why0 = (f"脚本猫后台沙箱握手失败（{sb[1][:80]}）" if sb
+                        else f"{NO_RUN_GRACE_MIN} 分钟零脚印")
+                logger.warning(f"🚨 账号 {n} 脚本未运行（{why0}），自愈 {len(plan)} 步都无效")
+                send(f"【告警】账号 {n} 脚本未运行",
+                     f"账号 {n} 的浏览器已启动，但{why0}；自动修复（{' → '.join(plan)}）都试过，"
+                     f"仍没有任何脚本日志。\n"
+                     f"请检查脚本猫扩展是否启用、脚本是否已打开，或该账号 Cookie 是否失效。")
+                continue
+            action = plan[stage - 1]
+            label = {"kick": "再次立即运行", "reload": "reload 扩展重建沙箱",
+                     "restart": "重启该账号浏览器"}[action]
+            first = (f"脚本猫后台沙箱握手失败（{sb[1][:80]}）" if sb
+                     else f"{SC_NORUN_GRACE_SEC} 秒零脚印")
+            if SC_NORUN_REPAIR:
+                logger.warning(f"🩺 账号 {n} {first} → 第 {stage}/{len(plan)} 步自愈：{label}")
+                ok, detail = _no_run_selfheal_step(n, ports.get(n) or 0,
+                                                   dirs.get(n) or "", action)
+                logger.info(f"    {'✅' if ok else '⚠️'} {detail}")
+                wait_s = 60 if action == "restart" else 45
+            else:
+                logger.warning(f"🩺 账号 {n} {first}（SC_NORUN_REPAIR=0，未自动修复）")
+                detail, wait_s = "已关闭自动修复（SC_NORUN_REPAIR=0）", 60
             with _NORUN_LOCK:
-                _NORUN_ALERTED.add(n)
-            msg = (f"账号 {n} 的浏览器已启动，但 {NO_RUN_GRACE_MIN} 分钟内"
-                   f"没有收到任何脚本运行日志（连一轮结束心跳都没有）。\n"
-                   f"脚本可能没有运行：请检查脚本猫扩展是否启用、脚本是否已打开、"
-                   f"或该账号 Cookie 是否失效。")
-            send(f"【告警】账号 {n} 脚本未运行", msg)
-            logger.warning(f"🚨 账号 {n} 脚本未运行（{NO_RUN_GRACE_MIN} 分钟内零脚印）")
-            # 零脚印 = 连 @crontab 都没敲过一次门（脚本猫自己的 install success 不算脚印），
-            # 这时 reload 扩展没用，直接走「立即运行」把它叫醒。
-            if ports.get(n):
-                _kick_script(n, ports[n], why="完全没跑")
+                _NORUN_FIX[n] = {"stage": stage, "next": now + wait_s}
 
         # ── ③ 长时间零输出 → 直接关掉这个账号的浏览器 ──
         #   为什么放在 ② 之前：② 是「先试着救」（reload 扩展），救了两轮还不出声，
@@ -3669,7 +3781,7 @@ def _calib_wait_sec(name: str, now: float = None) -> float:
     return CALIB_AFTER_KICK_SEC - gap if gap < CALIB_AFTER_KICK_SEC else 0.0
 
 
-def _kick_script(name: str, port: int, why: str = "") -> bool:
+def _kick_script(name: str, port: int, why: str = "", force: bool = False) -> bool:
     """让脚本猫立刻执行一次这个账号的签到脚本（= 脚本猫菜单「🚀 立即运行」同一通道）。
 
     脚本是 @crontab 脚本，正常由脚本猫每 30 分钟唤醒；这里只是把「等下一次唤醒」
@@ -3698,7 +3810,7 @@ def _kick_script(name: str, port: int, why: str = "") -> bool:
     now = time.time()
     with _NORUN_LOCK:
         last = _KICK_TS.get(name, 0.0)
-    if last and (now - last) < KICK_MIN_GAP:
+    if last and (now - last) < KICK_MIN_GAP and not force:
         logger.info(f"  👟 账号 {name} {int(now - last)} 秒前刚触发过，本次不重复触发{tail}"
                     f"（KICK_MIN_GAP={int(KICK_MIN_GAP)}s，SC_KICK_MIN_GAP 可调）")
         return True

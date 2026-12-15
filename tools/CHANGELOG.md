@@ -15,6 +15,23 @@
 
 ---
 
+## v1.2.44 · 2026-12-15（仅 zy.py：脚本猫沙箱握手失败可见 + 零脚印 45 秒自愈）
+
+> `tools/zy.py` 1.2.43 → **1.2.44**。脚本本体不动（仍是 1.3.37）。
+> `tools/zy.py` · 8045 行 · md5 前 8 位 `67c7df14`
+
+- **真因**：12-15 long 浏览器启动时 ScriptCat 后台沙箱握手超时
+  （`offscreen-sandbox-handshake`: getExtensionEnv 5s 超时 / 15s 无就绪信号），此后
+  `runScript` 全被静默丢弃；这两条日志**没有脚本名**，旧版采集 `if not sname: continue`
+  直接过滤，前台只剩 `install success`，看起来像"账号没跑"。
+- **改**：无脚本名内部错误照常打印并记录 `_SANDBOX_ERR` + 叫醒守护；部署踢过后
+  45 秒仍零脚印自动分阶段自愈（有沙箱报错：reload 扩展 → 重启浏览器；否则：
+  补踢 → reload → 重启），全无效才告警；`_kick_script(force=True)` 可越过 90s 踢冷却；
+  守护轮询 120s→20s。新增 `SC_NORUN_GRACE_SEC`(45)、`SC_NORUN_REPAIR`(1)。
+- **验证**：`/tmp/zy_norun_1244_test.py` 16 项通过；`py_compile`、`version_sync --check` 通过。
+
+---
+
 ## v1.3.37 · 2026-12-14（脚本本体：撤销轮内续做，改成「任务不变、执行时间随机」）
 
 > `microsoft-rewards.user.js` 1.3.36 → **1.3.37**。zy.py 不动（仍是 1.2.43）。
