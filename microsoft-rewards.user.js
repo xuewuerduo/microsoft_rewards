@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.37
+// @version      1.3.38
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -3955,7 +3955,16 @@ const __scBgKeepAlive = (function() {
                         const panelResult = await this.getSearchQuotaFromPanel(false);
                         if (panelResult) {
                             Utils.log("🟢", "页面未命中搜索配额，使用面板接口兜底");
+                            /* 余额口径（v1.3.38）：面板浮窗的 availablePoints 是另一套口径，
+                               2026-12-17 long 实测恒定高 630（浮窗 6094 ↔ 账号 5464，两边涨跌同步；
+                               网页「可用积分」和 初始积分/endBalance 的 DAPI 口径一致）。
+                               面板这里只借 PC 进度，余额优先用本页 SSR 解析到的账号余额，
+                               本页没解析出余额时才退回浮窗值（汇总那边还会用 endBalance 兜）。 */
+                            const pageBal = Number(balance) || 0;
+                            const panelBal = Number(panelResult.balance) || 0;
                             return Object.assign({ todayDetails: [], history: null }, panelResult, {
+                                balance: pageBal || panelBal,
+                                panelBalance: panelBal,
                                 earnedToday, mobile: { progress: mobCur, max: mobMax },
                                 dailyOffer, readProgress: RewardsAuto.state.readProgress ?? 0,
                                 readMax: RewardsAuto.state.readMax ?? 30
@@ -4568,7 +4577,7 @@ const __scBgKeepAlive = (function() {
                     continue;
                 }
                 if (!light) {
-                    Utils.log("📊", `面板查询(${host}): PC ${sum.progress}/${sum.max}, 积分 ${balance}`);
+                    Utils.log("📊", `面板查询(${host}): PC ${sum.progress}/${sum.max}, 浮窗积分 ${balance}`);
                 }
                 return { balance, pc: { progress: sum.progress, max: sum.max } };
             }
@@ -11814,7 +11823,16 @@ const __scBgKeepAlive = (function() {
                     if (this.claimSummary) rows.push("🎁 领取积分 · " + this.claimSummary);
                     const dayEarnedKnown = info.earnedToday != null && Number.isFinite(Number(info.earnedToday));
                     const dayEarned = dayEarnedKnown ? Number(info.earnedToday) : earned;
-                    const totalPoints = info.balance || endBalance || 0;
+                    /* 总积分口径（v1.3.38）：endBalance 与「初始积分」同源（DAPI/getuserinfo，
+                       与网页「可用积分」一致）；info.balance 在页面未命中配额时会来自
+                       Bing 浮窗 availablePoints（另一套口径，12-17 long 恒高 630）。
+                       所以优先 endBalance，其次页面余额，最后才是浮窗值。 */
+                    const panelBal = Number(info.panelBalance) || 0;
+                    const totalPoints = endBalance || info.balance || 0;
+                    if (endBalance > 0 && panelBal > 0 && panelBal !== endBalance) {
+                        Utils.log("⚠️", `积分口径：汇总按账号可用积分 ${totalPoints} 显示`
+                            + `（Bing 浮窗口径 ${panelBal}，差 ${panelBal - totalPoints}；浮窗数不作准）`);
+                    }
                     rows.push("💰 今日获取 +" + dayEarned
                         + (dayEarnedKnown ? "" : "（本轮）")
                         + " · 总积分 " + totalPoints);
