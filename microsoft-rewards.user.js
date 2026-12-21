@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         微软积分（优化版）
 // @namespace    https://rewards.bing.com/
-// @version      1.3.38
+// @version      1.3.39
 // @description  每天在后台自动完成 Microsoft Rewards 任务获取积分奖励，✅签入(PC+App静默)、✅阅读、✅活动、✅搜索、✅Quiz、✅拼图、✅热搜API、✅二次扫描、✅积分通知、✅自动领取待领积分、✅连签任务检测、✅每日活动自动上报、✅桌面应用每周专属任务、✅月度计划、✅Edge 浏览连签、✅国际版每日活动、✅出口检测（非大陆 IP 直接停手）；任务逻辑取自 #8787 v1.5.9，另加多账号 CDP 端口认领、zy.py 日志转发、中文热搜词池
 // @icon         https://bing.com/th?id=OMR.icon-96.png&pid=Rewards
 // @license      MIT
@@ -146,6 +146,20 @@ Config:
         default: 4
         min: 1
         max: 15
+        unit: 次
+    searchExtraMin:
+        title: 额外搜索-配额(60分)满后每天再多搜几次的下限(默认3；每天开跑前随机掷一个总数，不按60分整点收手)
+        type: number
+        default: 3
+        min: 0
+        max: 20
+        unit: 次
+    searchExtraMax:
+        title: 额外搜索-配额(60分)满后每天再多搜几次的上限(默认8；两个值相同=每天固定多搜这么多次；0=关闭)
+        type: number
+        default: 8
+        min: 0
+        max: 20
         unit: 次
     readRoundMax:
         title: 分轮-单轮阅读篇数上限(默认2篇；允许掷到0=本轮完全不读)
@@ -9558,6 +9572,60 @@ const __scBgKeepAlive = (function() {
             return this._share(n, lo, hi);
         },
 
+        /* ── 每日额外搜索（v1.3.39）──
+           配额 60 分（20 次 ×3）做完后不再立刻收手：每天开跑前随机掷一个额外次数
+           （searchExtraMin~searchExtraMax，默认 3~8 次），把这几次也做完才算今天的搜索结束。
+           目的：不固定卡在「刚好 60 分 / 刚好 20 次」收手，行为更像真人随机多搜几次。
+           每天掷一次、跨轮/跨浏览器重启都保留（Config.searchExtraDay = {day,target,done}）；
+           配额满后服务端不再加分是预期的，所以额外搜索不计入「连续未记账」刹车、
+           也不触发限流冷却；次数只以「真实发出搜索」为准。 */
+        searchExtraCfg() {
+            const num = (k, d) => {
+                const v = Number(GM_getValue(k, d));
+                return Number.isFinite(v) ? v : d;
+            };
+            const hi = Math.max(0, Math.min(20, Math.round(num("Config.searchExtraMax", 8))));
+            const lo = Math.max(0, Math.min(hi, Math.round(num("Config.searchExtraMin", 3))));
+            return { min: lo, max: hi };
+        },
+
+        /* 今天的额外搜索状态；当天第一次调用时掷出目标次数并落盘。
+           fresh=true 表示这次调用刚掷出来的（调用方可以据此打一行日志）。 */
+        searchExtraState() {
+            const today = Utils.getTodayNum();
+            const cfg = this.searchExtraCfg();
+            /* max=0 = 关闭额外搜索（当天已掷过的目标也立刻失效，不用等到明天） */
+            if (!(cfg.max > 0)) return { day: today, target: 0, done: 0, fresh: false };
+            const raw = GM_getValue("Config.searchExtraDay", null);
+            if (raw && Number(raw.day) === today) {
+                const target = Math.max(0, Math.min(20, Math.round(Number(raw.target) || 0)));
+                const done = Math.max(0, Math.min(target, Math.round(Number(raw.done) || 0)));
+                return { day: today, target, done, fresh: false };
+            }
+            const target = cfg.min + Math.floor(Math.random() * (cfg.max - cfg.min + 1));
+            const box = { day: today, target, done: 0 };
+            GM_setValue("Config.searchExtraDay", box);
+            return { day: today, target, done: 0, fresh: true };
+        },
+
+        searchExtraRemain() {
+            /* 搜索任务关了就不存在「额外多搜」：不能让它拖住休息/收尾判定 */
+            try { if (!Utils.taskOn("Tasks.search")) return 0; } catch (_) {}
+            const s = this.searchExtraState();
+            return Math.max(0, s.target - s.done);
+        },
+
+        /* 记一次（或 n 次）额外搜索已完成，返回新的已完成数 */
+        markSearchExtra(n = 1) {
+            const s = this.searchExtraState();
+            const add = Math.max(0, Math.round(Number(n) || 0));
+            const done = Math.min(s.target, s.done + add);
+            if (done !== s.done) {
+                GM_setValue("Config.searchExtraDay", { day: s.day, target: s.target, done });
+            }
+            return done;
+        },
+
         /* 本轮阅读份额（单位：篇）。0~2 篇（readRoundMax），允许掷到 0（本轮完全不读）。
            一天上限 10 篇；份额压到 2 篇后大约 5~8 轮摊完，不会头两轮就读光。 */
         readShare(remain) {
@@ -9633,14 +9701,24 @@ const __scBgKeepAlive = (function() {
         /* 今天还剩多少 PC 搜索配额（v1.3.36）：轮末由 runAll 落一条 {day, left}。
            只有一个用途 —— 还有配额没做完就不排轮间休息：30 分钟唤醒 ×每轮只跑 5~10 分钟，
            再休一个槽就是「14:10 收工、14:30 才跑」这种 20 分钟的纯空档。 */
-        markPcLeft(left) {
+        /* extra = 今天额外搜索还差几次（v1.3.39）：配额满了但额外次数没做完，同样不排休息 */
+        markPcLeft(left, extra = 0) {
             GM_setValue("Config.pcLeftToday",
-                { day: Utils.getTodayNum(), left: Math.max(0, Math.round(Number(left) || 0)) });
+                {
+                    day: Utils.getTodayNum(),
+                    left: Math.max(0, Math.round(Number(left) || 0)),
+                    extra: Math.max(0, Math.round(Number(extra) || 0))
+                });
         },
         pcLeftToday() {
             const box = GM_getValue("Config.pcLeftToday", null);
             if (!box || Number(box.day) !== Utils.getTodayNum()) return 0;
             return Math.max(0, Number(box.left) || 0);
+        },
+        pcExtraLeftToday() {
+            const box = GM_getValue("Config.pcLeftToday", null);
+            if (!box || Number(box.day) !== Utils.getTodayNum()) return 0;
+            return Math.max(0, Number(box.extra) || 0);
         },
 
         /* ── 轮内节奏（v1.3.37）──
@@ -9698,6 +9776,11 @@ const __scBgKeepAlive = (function() {
             const pcLeft = this.pcLeftToday();
             if (pcLeft > 0) {
                 return { skip: false, rest: 0, slot, spend: false, why: `今天还有 PC ${pcLeft} 分搜索没做完，不排休息` };
+            }
+            /* v1.3.39：配额满了但今天的「额外多搜」还没做完，也不排休息，免得额外次数拖到收工 */
+            const extraLeft = Utils.taskOn("Tasks.search") ? this.pcExtraLeftToday() : 0;
+            if (extraLeft > 0) {
+                return { skip: false, rest: 0, slot, spend: false, why: `今天还有 ${extraLeft} 次额外搜索没做完，不排休息` };
             }
             const left = this.restLeft();
             if (left > 0) return { skip: true, rest: left - 1, slot, spend: true, why: "休息槽未用完" };
@@ -10534,13 +10617,30 @@ const __scBgKeepAlive = (function() {
                 API.clearSearchGuard(false);
             };
 
-            if (progress >= max) {
+            /* 每日额外搜索（v1.3.39）：配额满 60 分后还要再多搜 searchExtraMin~Max 次
+               （每天随机掷一个总数，存 Config.searchExtraDay）。只有「配额满 + 额外次数也做完」
+               才算今天的搜索完成；否则会刚好卡在 60/60 收手，zy.py 也会提前关浏览器。 */
+            const extraState0 = RoundPlan.searchExtraState();
+            /* 一天只提示一次「今天额外要搜几次」，不管目标是哪一次调用先掷出来的 */
+            if (extraState0.target > 0
+                && (Number(GM_getValue("Config.searchExtraNoticedDay", 0)) || 0) !== Utils.getTodayNum()) {
+                const exCfg = RoundPlan.searchExtraCfg();
+                GM_setValue("Config.searchExtraNoticedDay", Utils.getTodayNum());
+                Utils.log("🎲", `今日额外搜索：配额满 ${max} 分后再多搜 ${extraState0.target} 次`
+                    + `（每天在 ${exCfg.min}~${exCfg.max} 次里随机掷，不按 60 分整点收手）`);
+            }
+            if (progress >= max && RoundPlan.searchExtraRemain() <= 0) {
                 markDone();
-                Utils.log("✅", `搜索配额已满 PC: ${progress}/${max}`);
+                Utils.log("✅", `搜索配额已满 PC: ${progress}/${max}`
+                    + (extraState0.target > 0 ? `（今日额外多搜 ${extraState0.done}/${extraState0.target} 次也已完成）` : ""));
                 return;
             }
+            if (progress >= max) {
+                Utils.log("🔍", `搜索配额已满 PC: ${progress}/${max}，但今日额外搜索还差 ${RoundPlan.searchExtraRemain()} 次`
+                    + `（已完成 ${extraState0.done}/${extraState0.target}），继续多搜`);
+            }
             if (this.searchDate === RewardsAuto.state.dateNowNum) {
-                Utils.log("🟡", "搜索配额未满，继续执行搜索任务");
+                Utils.log("🟡", progress < max ? "搜索配额未满，继续执行搜索任务" : "额外搜索还没做完，继续执行搜索任务");
                 this.searchDate = 0;
             }
             /* 冷却中直接跳过：连配额请求都不发，到期由调度自动重试。
@@ -10559,14 +10659,20 @@ const __scBgKeepAlive = (function() {
                gap 只留作本轮基准的初值，peakGap 记录实际观测到的最大间隔用于日志自证。 */
             let peakGap = gap;
             let lastStart = 0;
-            const needed = Math.max(1, Math.ceil((max - progress) / 3));
+            const quotaNeed = Math.max(0, Math.ceil((max - progress) / 3));
+            const extraRemain0 = RoundPlan.searchExtraRemain();
+            const needed = Math.max(1, quotaNeed + extraRemain0);
             /* 本轮份额：不再「能搜多少搜多少」，掷一个 2~7 次的本轮上限，
                做完就收手，剩下的留给后面的轮 —— 这样 30 次会被摊到 6~7 轮，
                而不是前 5 轮一个接一个地搜完。掷到 0 = 本轮完全不碰搜索。 */
-            const share = RoundPlan.searchShare(needed);
+            let share = RoundPlan.searchShare(needed);
+            /* 配额已经满了、只差额外次数（v1.3.39）：份额掷到 0 也至少做 1 次，
+               别让额外搜索被空转轮一路拖到收工。 */
+            if (progress >= max && extraRemain0 > 0 && share <= 0) share = 1;
             RewardsAuto.state.searchShareRound = share > 0 ? share : 0;
             if (!(share > 0)) {
-                Utils.log("🎲", `本轮搜索份额掷到 0（还有 ${needed} 次没做，留给后面的轮）；本轮跳过搜索`);
+                Utils.log("🎲", `本轮搜索份额掷到 0（还有 ${needed} 次没做`
+                    + `${extraRemain0 > 0 ? `，其中额外多搜 ${extraRemain0} 次` : ""}，留给后面的轮）；本轮跳过搜索`);
                 return;
             }
             /* 本轮硬上限 = 份额本身（v1.3.5）。
@@ -10579,6 +10685,7 @@ const __scBgKeepAlive = (function() {
             SEARCH_PACER.rollRoundBias();
             const gapRange = SEARCH_PACER.searchCycleRange();
             let attempts = 0, credits = 0, sinceCredit = 0, verifyFails = 0, streakNoCredit = 0;
+            let extraIssued = 0;   // 本轮「配额满后的额外多搜」实际发出次数（v1.3.39）
             let lastCreditAt = startedAt;
             /* 总积分基线：只在「PC 计数器读不到」时用作第二判据（见下面的兜底分支）。
                读不到就是 0，此时不做余额判断，不虚报任何进展。 */
@@ -10638,13 +10745,19 @@ const __scBgKeepAlive = (function() {
                 return `${base} ${tails[Utils.randomRange(0, tails.length - 1)]}`;
             };
 
-            Utils.log("🔍", `单轮搜索 ${deadlineMin} 分钟，${share >= needed ? "本轮做满（收尾时段/剩余不多，不再分份额）" : `本轮份额 ${share} 次（还差约 ${needed} 次，余下留给后面的轮）`}，间隔 ${gapRange.lo}~${gapRange.hi} 秒随机（本轮基准 ${gapRange.base} 秒 ±${Math.round(SEARCH_PACER.jitterPct() * 100)}%），还差 ${Math.max(0, max - progress)} 分`);
+            Utils.log("🔍", `单轮搜索 ${deadlineMin} 分钟，${share >= needed ? "本轮做满（收尾时段/剩余不多，不再分份额）" : `本轮份额 ${share} 次（还差约 ${needed} 次，余下留给后面的轮）`}，间隔 ${gapRange.lo}~${gapRange.hi} 秒随机（本轮基准 ${gapRange.base} 秒 ±${Math.round(SEARCH_PACER.jitterPct() * 100)}%），还差 ${Math.max(0, max - progress)} 分`
+                + (extraRemain0 > 0
+                    ? `＋额外多搜 ${extraRemain0} 次（今日 ${extraState0.done}/${extraState0.target}）`
+                    : (extraState0.target > 0 ? `（今日额外多搜 ${extraState0.done}/${extraState0.target} 已做完）` : "")));
 
             while (attempts < attemptCap && Date.now() < hardDeadline) {
                 /* 每轮搜索前确认这一轮还活着（超时就抛错退出，锁被接管也退出） */
                 this.tick();
                 await RegionGuard.guard("PC 搜索");
 
+                /* 配额已满后的搜索就是「额外多搜」（v1.3.39）：服务端不再加分是预期的，
+                   只统计发出次数，不参与「连续未记账」刹车，也不计入限流证据。 */
+                const isExtra = progress >= max && RoundPlan.searchExtraRemain() > 0;
                 attempts++;
                 const iterStart = Date.now();
                 let query;
@@ -10658,14 +10771,24 @@ const __scBgKeepAlive = (function() {
                 if (!query) query = pickPoolWord();
                 for (let i = 0; i < 5 && query && usedQueries.has(query); i++) query = pickPoolWord();
                 if (query) rememberUsed(query);
-                Utils.log("🔍", `[PC] 第 ${attempts} 次搜索（记账 ${progress}/${max}，本轮基准 ${gapRange.base}s）：${query}`);
+                const extraStNow = isExtra ? RoundPlan.searchExtraState() : null;
+                Utils.log("🔍", extraStNow
+                    ? `[PC] 第 ${attempts} 次搜索（额外多搜 ${extraStNow.done + 1}/${extraStNow.target}，配额已满 ${progress}/${max}，本轮基准 ${gapRange.base}s）：${query}`
+                    : `[PC] 第 ${attempts} 次搜索（记账 ${progress}/${max}，本轮基准 ${gapRange.base}s）：${query}`);
 
+                let issued = false;
                 try {
                     const html = await API.getSearchPage(query, false);
-                    if (html) await API.reportSearch(html, query, false);
+                    if (html) { await API.reportSearch(html, query, false); issued = true; }
                 } catch (e) {
                     if (e && e.regionBlocked) throw e;
                     Utils.log("🟡", `搜索失败: ${e.message}`);
+                }
+                /* 额外搜索只有「真的把搜索发出去了」才计 1 次（失败的不算，留给后续轮） */
+                if (isExtra && issued) {
+                    const exDone = RoundPlan.markSearchExtra(1);
+                    extraIssued++;
+                    Utils.log("🎲", `额外多搜已记 ${exDone}/${extraStNow.target} 次（配额已满，不加分是预期）`);
                 }
                 await Utils.delay(Utils.randomRange(SEARCH_PACER.OBSERVE_MIN, SEARCH_PACER.OBSERVE_MAX));
 
@@ -10690,15 +10813,23 @@ const __scBgKeepAlive = (function() {
                         Utils.log("✅", `记账成功 +${progress - before}（${progress}/${max}）`);
                     } else {
                         progress = Math.max(progress, quota.progress);
-                        sinceCredit++;
-                        streakNoCredit++;
-                        const left = Math.round((SEARCH_PACER.NO_CREDIT_LIMIT - (Date.now() - lastCreditAt)) / 60000);
-                        Utils.log("🟡", `本次未记账（${progress}/${max}，连续 ${sinceCredit} 次；再 ${Math.max(0, left)} 分钟没进展就本轮收手）`);
+                        if (progress >= max) {
+                            /* 配额已满后的额外搜索本来就不该加分：不计「未记账」，也不喂刹车 */
+                            sinceCredit = 0;
+                            streakNoCredit = 0;
+                            lastCreditAt = Date.now();
+                        } else {
+                            sinceCredit++;
+                            streakNoCredit++;
+                            const left = Math.round((SEARCH_PACER.NO_CREDIT_LIMIT - (Date.now() - lastCreditAt)) / 60000);
+                            Utils.log("🟡", `本次未记账（${progress}/${max}，连续 ${sinceCredit} 次；再 ${Math.max(0, left)} 分钟没进展就本轮收手）`);
+                        }
                     }
-                } else {
+                } else if (progress < max) {
                     /* 兜底判据：不碰手机配额（会把 PC 没加分误判成加了）。
                        只用「总积分有没有涨」证明这次不是纯空转，不用它推 PC 进度 ——
-                       progress 不动，等下一轮真配额校正。 */
+                       progress 不动，等下一轮真配额校正。
+                       配额已满时（额外搜索）读不到配额无所谓，直接跳过这节。 */
                     const balNow = await API.getBalance();
                     const gained = (balNow > 0 && lastBalance > 0) ? (balNow - lastBalance) : 0;
                     if (balNow > 0) lastBalance = balNow;
@@ -10716,22 +10847,29 @@ const __scBgKeepAlive = (function() {
                 }
                 RewardsAuto.state.pcProgress = progress;
 
-                if (progress >= max) break;
+                if (progress >= max && RoundPlan.searchExtraRemain() <= 0) {
+                    const exNow = RoundPlan.searchExtraState();
+                    if (exNow.target > 0) {
+                        Utils.log("✅", `配额已满且今日额外多搜 ${exNow.done}/${exNow.target} 次已完成，本轮不再多搜`);
+                    }
+                    break;
+                }
 
                 const noCreditMs = Date.now() - lastCreditAt;
 
-                /* 刹车一：连续 STREAK_STOP 次零记账就停，不必等满 10 分钟。 */
-                if (streakNoCredit >= SEARCH_PACER.STREAK_STOP && attempts >= SEARCH_PACER.MIN_ATTEMPTS_BEFORE_GIVEUP) {
+                /* 刹车一：连续 STREAK_STOP 次零记账就停，不必等满 10 分钟。
+                   配额已满后的额外搜索本来就不加分，这三道刹车一律跳过（仍受份额与轮截止约束）。 */
+                if (progress < max && streakNoCredit >= SEARCH_PACER.STREAK_STOP && attempts >= SEARCH_PACER.MIN_ATTEMPTS_BEFORE_GIVEUP) {
                     Utils.log("🟡", `连续 ${streakNoCredit} 次搜索都没有记账（本轮 ${attempts} 次，${progress}/${max}），`
                         + `判定当前通道不记账，本轮提前收手，交给冷却后重试`);
                     break;
                 }
 
-                if (noCreditMs >= SEARCH_PACER.NO_CREDIT_LIMIT && attempts >= SEARCH_PACER.MIN_ATTEMPTS_BEFORE_GIVEUP) {
+                if (progress < max && noCreditMs >= SEARCH_PACER.NO_CREDIT_LIMIT && attempts >= SEARCH_PACER.MIN_ATTEMPTS_BEFORE_GIVEUP) {
                     Utils.log("🟡", `连续 ${Math.round(noCreditMs / 60000)} 分钟没有任何记账（本轮 ${attempts} 次搜索），判定被限流，本轮收手（已记 ${progress}/${max}）`);
                     break;
                 }
-                if (verifyFails >= 6) {
+                if (progress < max && verifyFails >= 6) {
                     Utils.log("🟡", `记账核对连续失败 ${verifyFails} 次，本轮结束（已记 ${progress}/${max}），下一轮用真实进度校正`);
                     break;
                 }
@@ -10763,16 +10901,30 @@ const __scBgKeepAlive = (function() {
                 RewardsAuto.state.pcMax = max;
             }
             const hitRate = attempts > 0 ? Math.round((credits / attempts) * 100) : 0;
-            if (finalInfo && progress >= max) {
+            const extraEnd = RoundPlan.searchExtraState();
+            const extraLeftEnd = Math.max(0, extraEnd.target - extraEnd.done);
+            const quotaDoneEnd = max > 0 && progress >= max;
+            const extraNote = extraEnd.target > 0
+                ? `，今日额外多搜 ${extraEnd.done}/${extraEnd.target} 次${extraIssued > 0 ? `（本轮 ${extraIssued} 次）` : ""}`
+                : "";
+            if (quotaDoneEnd && extraLeftEnd <= 0) {
                 markDone();
                 /* 单个任务做完 ≠ 今天全做完：这里只写日志，
                    真正的完成通知由轮末汇总（notifyDone）统一发一条。 */
                 Utils.log("🔵",
-                    `🔍 搜索任务完成！PC: ${progress}/${max}（本轮 ${attempts} 次搜索、记账 ${credits} 次，用时 ${elapsed}s，最大间隔 ${Math.round(peakGap / 1000)}s）`);
+                    `🔍 搜索任务完成！PC: ${progress}/${max}（本轮 ${attempts} 次搜索、记账 ${credits} 次${extraNote}，用时 ${elapsed}s，最大间隔 ${Math.round(peakGap / 1000)}s）`);
+            } else if (quotaDoneEnd) {
+                /* 配额满但额外次数没做完（v1.3.39）：绝不能 markDone ——
+                   否则汇总把搜索当已达标、zy.py 收到 QLREPORT-END 提前关浏览器，额外搜索就半途而废了。
+                   recordSearchRound 在 cur>=cap 时会自己清零限流计数，不会误判限流。 */
+                API.recordSearchRound(attempts, credits, progress, max);
+                Utils.log("🟡",
+                    `PC 配额已满 ${progress}/${max}，今日额外多搜还差 ${extraLeftEnd} 次（已完成 ${extraEnd.done}/${extraEnd.target}${extraIssued > 0 ? `，本轮多搜 ${extraIssued} 次` : ""}），下一轮继续`);
+                this.save();
             } else {
                 API.recordSearchRound(attempts, credits, progress, max);
                 Utils.log("🟡",
-                    `搜索未满 PC: ${progress}/${max}，本轮 ${attempts} 次搜索、记账 ${credits} 次（${hitRate}%），用时 ${elapsed}s，最大间隔 ${Math.round(peakGap / 1000)}s（剩余配额留到下一次定时唤醒）`);
+                    `搜索未满 PC: ${progress}/${max}，本轮 ${attempts} 次搜索、记账 ${credits} 次（${hitRate}%）${extraNote}，用时 ${elapsed}s，最大间隔 ${Math.round(peakGap / 1000)}s（剩余配额留到下一次定时唤醒）`);
                 this.save();
             }
         },
@@ -11689,7 +11841,11 @@ const __scBgKeepAlive = (function() {
                     const signOk = this.signDate === today;
                     /* 进度已满也算达标：标记位可能因刷新/跨实例丢失，服务端进度才是事实 */
                     const readOk = readDone || (readMaxProg > 0 && readProg >= readMaxProg);
-                    const searchOk = info.pc.progress >= info.pc.max;
+                    /* 搜索达标口径（v1.3.39）：配额满 60 分 AND 今日「额外多搜」也做完才算达标。
+                       只看 progress>=max 的话，额外次数会因 allDone=true（提前推结束、zy.py 关浏览器）被截断。 */
+                    const searchExtraEnd = Utils.taskOn("Tasks.search") ? RoundPlan.searchExtraState() : { target: 0, done: 0 };
+                    const searchExtraLeft = Math.max(0, searchExtraEnd.target - searchExtraEnd.done);
+                    const searchOk = info.pc.progress >= info.pc.max && searchExtraLeft <= 0;
                     const promosOk = this.promosDate === today;
                     const promosUnknown = !!RewardsAuto.state.promosUnknown && !promosOk;
                     /* 每日活动是「当天一次」的：补漏轮不重跑，dailySetRes 必为 null。
@@ -11815,7 +11971,10 @@ const __scBgKeepAlive = (function() {
                     }
                     row("📅 签到", signOn, signOk, this.streakDays > 0 ? "连签 " + this.streakDays + " 天" : "");
                     row("📋 阅读", readOn, readOk, readProg + "/" + readMaxProg);
-                    row("🔍 PC 搜索", searchOn, searchOk, info.pc.progress + "/" + info.pc.max);
+                    row("🔍 PC 搜索", searchOn, searchOk, info.pc.progress + "/" + info.pc.max
+                        + (searchExtraEnd.target > 0
+                            ? `（额外多搜 ${searchExtraEnd.done}/${searchExtraEnd.target}${searchExtraLeft > 0 ? `，还差 ${searchExtraLeft} 次` : ""}）`
+                            : ""));
                     if (mob.max > 0) rows.push("📱 手机搜索 · " + tick(mobOk) + " " + mob.progress + "/" + mob.max);
                     if (RewardsAuto.state.lockedCount > 0) {
                         rows.push("🔒 锁卡 · " + RewardsAuto.state.lockedCount + " 张 / " + RewardsAuto.state.lockedPoints + " 分");
@@ -11938,11 +12097,14 @@ const __scBgKeepAlive = (function() {
                         /* 把「今天还剩多少 PC 配额」落盘（v1.3.36）：下一槽的 decide() 靠它决定
                            该不该排休息。写在这里而不是轮末日志里 —— 汇总/通知都可能抛异常。 */
                         const pcMaxNow = Number(RewardsAuto.state.pcMax) || 0;
+                        const extraLeftNow = RoundPlan.searchExtraRemain();
                         if (pcMaxNow > 0) {
-                            RoundPlan.markPcLeft(Math.max(0, pcMaxNow - (Number(RewardsAuto.state.pcProgress) || 0)));
+                            RoundPlan.markPcLeft(Math.max(0, pcMaxNow - (Number(RewardsAuto.state.pcProgress) || 0)), extraLeftNow);
                         }
-                        const pcDone = Number(RewardsAuto.state.pcMax) > 0
-                            && Number(RewardsAuto.state.pcProgress) >= Number(RewardsAuto.state.pcMax);
+                        /* 搜索「做完」= 配额满 60 分 且 今日额外多搜也做完（v1.3.39） */
+                        const pcDone = pcMaxNow > 0
+                            && Number(RewardsAuto.state.pcProgress) >= pcMaxNow
+                            && extraLeftNow <= 0;
                         if (pcDone && !RoundPlan.ONESHOT_KEYS.filter(k => !RoundPlan.oneshotOff(k))
                                 .every(k => RoundPlan.oneshotDone(k))) {
                             GM_setValue("Config.oneshotForceDay", Utils.getTodayNum());
@@ -13296,6 +13458,13 @@ const __scBgKeepAlive = (function() {
             const rdMax = Number(GM_getValue("Config.readRoundMax", 2));
             text += `分轮份额：搜索 每轮 2~${Number.isFinite(srMax) ? srMax : 4} 次、阅读 每轮 0~${Number.isFinite(rdMax) ? rdMax : 2} 篇（各自独立掷骰，掷到 0 = 本轮完全不碰）\n`
                 + `  （不再「一轮能塞多少塞多少」，30 次搜索被摊到 6~7 轮而不是 5 轮做完；${sHour} 点后一律做满）\n`;
+        }
+        {
+            const exCfg = RoundPlan.searchExtraCfg();
+            const exSt = RoundPlan.searchExtraState();
+            const exLeft = Math.max(0, exSt.target - exSt.done);
+            text += `额外搜索：配额满 60 分后每天再多搜 ${exCfg.min}~${exCfg.max} 次（随机掷总数，不按 60 分整点收手）`
+                + `；今日掷到 ${exSt.target} 次、已多搜 ${exSt.done} 次${exSt.target > 0 ? (exLeft > 0 ? `（还差 ${exLeft} 次）` : "（已完成）") : ""}\n`;
         }
         {
             const rbOn = Utils.flag("Config.realBrowse", false);

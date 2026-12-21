@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# @version 1.2.44   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
+# @version 1.2.45   ← 与下方 __version__ 同值；本行由 tools/version_sync.py 同步，勿手改
 """
 朱雀面板任务：启动 Chromium 浏览器，配合「脚本猫-微软积分商城签到脚本」自动完成微软积分签到
 （朱雀镜像环境：labwc + wayvnc + websockify(noVNC) 按需桌面，默认无头浏览器省资源）
@@ -215,7 +215,7 @@ Python 脚本负责：启动前获取热搜词 → 启动浏览器 → 登录检
 # 部署到容器后可用 `python3 zy.py --version` 或看启动日志首行核对是不是同一份。
 # 发版时与 JS @version 一起 bump；仅 py 侧修复时也可单独 bump（如本次 1.1.0：JS 仍为 1.0.9）。
 # 改完记得同步文件第 3 行的 `# @version`（tools/version_sync.py 会自动对齐）。
-__version__ = "1.2.44"
+__version__ = "1.2.45"
 
 import os
 import re
@@ -2742,6 +2742,9 @@ _PROGRESS = {}   # name -> {"sig": tuple, "same": int, "at": ts, "text": str}
 # 不认这个标记，就会把「PC 已满 + 阅读份额掷 0」的正常空转轮当成停滞关掉浏览器。
 _IDLE = {}       # name -> True（只在本轮内有效，汇总行或新一轮开始时清掉）
 _RE_IDLE = re.compile(r"本轮(阅读|搜索)份额掷到 0")
+# zy.py 1.2.45（配脚本 1.3.39）：配额满 60 分后还要随机「额外多搜」几次，那几轮分/积分本来就不会动
+# （配额已满服务端不再计分），汇总行会带「额外多搜 a/b，还差 n 次」——同样不算停滞证据。
+_RE_EXTRA_SEARCH = re.compile(r"额外多搜\s*\d+\s*/\s*\d+[^↵\n]*还差\s*\d+\s*次")
 
 # 汇总行里「只能等时间/服务端、脚本自己推不动」的缺口项。
 # 实测：账号全部实质任务达标后只剩 Edge 连签待服务端确认（达标 5/6、Edge 0/30），
@@ -2826,12 +2829,17 @@ def _note_progress(name, line):
         prev_same = same
         idle = bool(_IDLE.pop(name, False))
         idle_used = False
+        extra_wait = bool(_RE_EXTRA_SEARCH.search(line or ""))
         sig_next = parsed["sig"]
         if parsed["waiting"]:
             # 缺口只剩「等时间/等服务端确认」的项（Edge 连签 / 月度按天解锁）：
             # 读数不变是正常的，不是卡住。清零计数，绝不判停滞、不关浏览器。
             # 否则会把全部实质任务已达标、只差 Edge 确认的账号误伤（11-24 joe/marvin-1）。
             same = 0
+        elif extra_wait:
+            # 配额已满、正在做「额外多搜」（v1.3.39）：积分/进度不动是预期，不计停滞
+            same = 0
+            sig_next = None
         elif idle:
             # 本轮份额掷到 0：脚本按设计就没碰这项，读数不动是必然的，不能当停滞证据。
             # 计数清零，并把 sig 置空 —— 让下一轮按「第一次见」重新数，

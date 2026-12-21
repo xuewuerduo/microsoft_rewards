@@ -15,6 +15,40 @@
 
 ---
 
+## v1.3.39 · 2026-12-21（脚本本体：搜索不再卡着 60 分收手，配额满后每天随机多搜 3~8 次）
+
+**需求**：搜索任务原来严格按 60 分（20 次 ×3）做，进度到 `60/60` 就收手，每天都是「刚好 60 分 / 刚好 20 次」。
+改成配额满后继续多搜几次、次数每天随机掷。
+
+**改动**：
+1. 每日额外搜索目标（`RoundPlan.searchExtraState/Cfg/Remain/markSearchExtra`）：每天在 `searchExtraMin~searchExtraMax`（默认 3~8 次）里随机掷一次，
+   存 `Config.searchExtraDay = {day, target, done}`；`searchExtraMax=0` 关闭。
+2. `doSearch` 支持额外模式：`progress >= max` 且额外次数没做完时不 `markDone`，继续按正常节拍搜；
+   `isExtra` 时只有真的发出搜索才 `markSearchExtra(1)`；配额满后跳过三道「零记账」刹车；份额掷到 0 也至少做 1 次。
+   「配额满 + 额外也做完」才写 `searchDate`，否则打「今日额外多搜还差 n 次，下一轮继续」。
+3. 达标口径延后：汇总 `searchOk` 要求 `额外剩余<=0`（行内显示 `60/60（额外多搜 a/b，还差 n 次）`）；
+   `markPcLeft(left, extra)` / `decide()` / `oneshotForceDay` 的 `pcDone` 都把额外剩余算进去，
+   不提前推 `QLREPORT-END`、不让 `zy.py` 提前关浏览器。
+4. 日志：每天首行 `🎲 今日额外搜索：配额满 60 分后再多搜 N 次…`；`[PC] 第 x 次搜索（额外多搜 a/b，配额已满 60/60…）`；
+   诊断面板加「额外搜索」一行。
+5. UserConfig 新增 `searchExtraMin`（默认 3）、`searchExtraMax`（默认 8）。
+
+文件：`microsoft-rewards.user.js`（13540 行，md5 `fba1bec0`）；发布说明 `tools/release-notes/v1.3.39.md`。
+验证：`/tmp/search_extra_1339_test.js` 42 项全过；`node --check`、`version_sync --check` 通过。
+
+---
+
+## v1.2.45 · 2026-12-21（仅 zy.py：配额满后的「额外多搜」轮次不算停滞）
+
+> `tools/zy.py` 1.2.44 → **1.2.45**（配脚本 1.3.39）。`tools/zy.py` · 8053 行 · md5 前 8 位 `758fe214`
+
+- 配额满 60 分后的额外搜索不加分，汇总读数连续几轮不变会被 `SC_STUCK_READS`（默认 3 轮）误判停滞关浏览器。
+- 新增 `_RE_EXTRA_SEARCH` 识别 `额外多搜 a/b…还差 n 次`；`_note_progress()` 命中时 `same=0`、`sig` 置空（与份额掷 0 的空转轮同等对待）；
+  额外次数做完后停滞判定照旧。
+- 验证：`/tmp/zy_extra_1245_test.py` 通过（额外等待 6 轮不判停滞；做完后/普通无进展仍判停滞）。
+
+---
+
 ## v1.3.38 · 2026-12-17（脚本本体：总积分按账号口径显示，不被 Bing 浮窗虚高数带偏）
 
 **现象**（12-17 long）：网页可用积分 5551，日志「总积分」却是 6094 → 6181。同轮里两套数恒定差 630、涨跌同步：
